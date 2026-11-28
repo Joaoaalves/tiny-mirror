@@ -179,6 +179,9 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
             "ml_webhook_process": CronTrigger.from_crontab(
                 settings.sync_ml_webhook_process_cron, timezone="UTC"
             ),
+            "ml_token_keepalive": CronTrigger.from_crontab(
+                settings.sync_ml_token_keepalive_cron, timezone="UTC"
+            ),
         }
     except ValueError as exc:
         logger.critical(
@@ -316,6 +319,9 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
 
     async def _ml_webhook_process() -> None:
         await ml_webhook_process_job(http_client, app.state.ml_token_service)
+
+    async def _ml_token_keepalive() -> None:
+        await ml_token_keepalive_job(getattr(app.state, "ml_token_service", None))
 
     scheduler.add_job(
         _token_rotation,
@@ -549,6 +555,12 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
         _ml_webhook_process,
         trigger=triggers["ml_webhook_process"],
         id="ml_webhook_process",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _ml_token_keepalive,
+        trigger=triggers["ml_token_keepalive"],
+        id="ml_token_keepalive",
         replace_existing=True,
     )
 
@@ -1451,6 +1463,16 @@ async def ml_promo_resubscribe_job(http_client: Any, ml_token_service: Any) -> N
         logger.info("ML promo resubscribe job completed", **stats)
 
 
+async def ml_token_keepalive_job(ml_token_service: Any) -> None:
+    """A cada 5 min: renova o token ML antes de o cache do Redis vencer. Nunca propaga."""
+    if ml_token_service is None:
+        return
+    try:
+        await ml_token_service.keep_fresh()
+    except Exception as exc:
+        logger.error("ML token keepalive failed", error=str(exc))
+
+
 async def ml_webhook_process_job(http_client: Any, ml_token_service: Any) -> None:
     """A cada minuto: processa as notificações push do ML pendentes
     (ml_webhook_notifications), re-sincronizando as promoções dos anúncios
@@ -1520,6 +1542,7 @@ __all__ = [
     "ml_promo_mirror_sweep_job",
     "ml_promo_recompute_job",
     "ml_promo_resubscribe_job",
+    "ml_token_keepalive_job",
     "ml_webhook_process_job",
     "orders_reconciliation_job",
     "orders_sync_job",
