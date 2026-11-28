@@ -109,6 +109,18 @@ class MercadoLivreTokenService:
         await self._cache_access_token(token)
         return token.access_token
 
+    async def keep_fresh(self) -> None:
+        """Renova antes do cache vencer. O cache sai do Redis 10 min antes do token e,
+        sem isto, só era renovado na 1ª chamada ML depois disso: leitores do Redis
+        (Severino) ficavam sem token nessa janela a cada 6h."""
+        async with self._session_factory() as session:
+            token = await self._repository_factory(session).get_current_token()
+        if token is None:
+            return
+        if token.is_expired() or token.is_expiring_soon(self.TOKEN_EXPIRY_WARNING_MINUTES):
+            token = await self._refresh_with_lock(token.refresh_token)
+        await self._cache_access_token(token)
+
     async def refresh_tokens(self) -> OAuthToken:
         async with self._session_factory() as session:
             current = await self._repository_factory(session).get_current_token()

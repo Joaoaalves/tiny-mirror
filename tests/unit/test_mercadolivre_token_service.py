@@ -337,3 +337,62 @@ async def test_refresh_stashes_rotation_and_clears_after_persist(
     assert stash_key in events
     assert events.index(stash_key) < events.index("db_save")
     assert f"redis_del:{MercadoLivreTokenService.REDIS_KEY_PENDING_ROTATION}" in events
+
+
+# ---------------------------------------------------------------------------
+# keep_fresh — renovação preventiva antes do cache do Redis vencer
+# ---------------------------------------------------------------------------
+async def test_keep_fresh_refreshes_inside_warning_window(
+    service: MercadoLivreTokenService,
+    mock_redis: AsyncMock,
+    mock_http_client: AsyncMock,
+    fake_repo: MagicMock,
+    make_response,
+) -> None:
+    expiring = OAuthToken(
+        access_token="ml.access",
+        refresh_token="ml.refresh",
+        expires_at=datetime.now(UTC) + timedelta(minutes=25),
+        refresh_expires_at=datetime.now(UTC) + timedelta(days=365),
+    )
+    fake_repo.get_current_token = AsyncMock(return_value=expiring)
+    mock_http_client.post = AsyncMock(return_value=make_response(200, json_body=_ML_TOKEN_PAYLOAD))
+
+    await service.keep_fresh()
+
+    mock_http_client.post.assert_awaited_once()
+    cached = [c for c in mock_redis.set.await_args_list if c.args[0] == "ml:access_token"]
+    assert cached[-1].args[1] == "new.ml.access"
+
+
+async def test_keep_fresh_only_recaches_a_fresh_token(
+    service: MercadoLivreTokenService,
+    mock_redis: AsyncMock,
+    mock_http_client: AsyncMock,
+    fake_repo: MagicMock,
+) -> None:
+    fake_repo.get_current_token = AsyncMock(return_value=_make_fresh_token(extra_hours=3))
+    mock_http_client.post = AsyncMock()
+
+    await service.keep_fresh()
+
+    mock_http_client.post.assert_not_awaited()
+    mock_redis.set.assert_awaited_once()
+    args, kwargs = mock_redis.set.await_args
+    assert args == ("ml:access_token", "ml.access")
+    assert kwargs["ex"] > 3 * 3600 - 600 - 60
+
+
+async def test_keep_fresh_without_db_row_is_noop(
+    service: MercadoLivreTokenService,
+    mock_redis: AsyncMock,
+    mock_http_client: AsyncMock,
+    fake_repo: MagicMock,
+) -> None:
+    fake_repo.get_current_token = AsyncMock(return_value=None)
+    mock_http_client.post = AsyncMock()
+
+    await service.keep_fresh()
+
+    mock_http_client.post.assert_not_awaited()
+    mock_redis.set.assert_not_awaited()
