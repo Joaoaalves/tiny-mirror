@@ -247,3 +247,179 @@ def test_parse_row_extracts_promo_id_and_type_from_action() -> None:
     assert p.promo_id == "P-MLB17791012"
     assert p.api_promo_type == "DEAL"  # tier -> DEAL
     assert p.action_label == "Participar"
+
+
+def _line(content: str, *, kind: str | None = None, color: str = "black") -> dict:
+    line: dict = {"primaryText": {"content": content, "color": color}}
+    if kind:
+        line["type"] = kind
+    return line
+
+
+def _row_5col(
+    name_lines: list[dict],
+    *,
+    desc_rs: str,
+    desc_pct: str,
+    final: str,
+    recebe: str,
+    tarifa: str = "-R$\xa07,57",
+    envio: str = "-R$\xa09,15",
+    reduzimos: str | None = None,
+    action: str = "Participar",
+    callback: str | None = None,
+) -> dict:
+    """Linha no layout de 5 colunas do painel (estrutura real de 2026-11-30)."""
+    charges: list[dict] = [
+        {
+            "type": "charges",
+            "totalCharges": {
+                "title": "Você recebe",
+                "value": recebe,
+                "detail": {
+                    "title": "Detalhe de custos",
+                    "costs": [
+                        {"id": "price", "label": "Preço*", "value": final},
+                        {
+                            "id": "sale_fee",
+                            "label": "Tarifa de venda**",
+                            "value": tarifa,
+                            "description": "Premium",
+                        },
+                        {
+                            "id": "shipping",
+                            "label": "Custo de envio do Mercado Livre e Full",
+                            "value": envio,
+                            "description": "Por conta do comprador",
+                        },
+                    ],
+                    "summary": {"label": "Você recebe", "value": recebe},
+                },
+            },
+        }
+    ]
+    if reduzimos:
+        charges.append(
+            {
+                "type": "inline-text",
+                "segments": [
+                    {"content": "Reduzimos "},
+                    {"content": f"R$ {reduzimos}"},
+                    {"content": " das suas tarifas por cada venda"},
+                ],
+            }
+        )
+    button: dict = {"text": action}
+    if callback:
+        button["urlCallback"] = callback
+    return {
+        "isEmptyState": False,
+        "isCoupon": False,
+        "columns": [
+            {"lines": name_lines},
+            {
+                "lines": [
+                    {
+                        "primaryText": {"content": desc_rs},
+                        "secondaryText": {"content": desc_pct},
+                    }
+                ]
+            },
+            {"lines": [_line(final), _line("2 preços de atacado")]},
+            {"lines": charges},
+            {"lines": [{"type": "button", "button": button}]},
+        ],
+    }
+
+
+def test_parse_5col_layout_lightning_reads_each_column_in_place() -> None:
+    # MLB4406743011 em 2026-11-30: desconto R$ 268,01 (59%), preço final
+    # R$ 188,99, você recebe R$ 99,63. O parser antigo gravava 188,99 como
+    # desconto e 99,63 como preço final.
+    row = _row_5col(
+        [
+            _line("Nova proposta!"),
+            _line("Oferta relâmpago", kind="default"),
+        ],
+        desc_rs="R$ 268,01",
+        desc_pct="(59%)",
+        final="R$ 188,99",
+        recebe="R$\xa099,63",
+    )
+    html = _page("MLB4406743011", [row], [])
+    (p,) = parse_page(html, SELLER)
+    assert p.promo_name == "Oferta relâmpago"
+    assert p.badge == "Nova proposta!"
+    assert p.is_suggested is True
+    assert p.discount_value == Decimal("268.01")
+    assert p.discount_pct == Decimal("59")
+    assert p.final_price == Decimal("188.99")
+    assert p.you_receive == Decimal("99.63")
+    assert p.sale_fee == Decimal("7.57")
+    assert p.shipping_cost == Decimal("9.15")
+    assert p.action_label == "Participar"
+
+
+def test_parse_5col_layout_name_vigencia_chip_and_smart_reduction() -> None:
+    row = _row_5col(
+        [
+            _line("BLACK FRIDAY", kind="pill", color="white"),
+            _line("Com redução de tarifas", kind="default"),
+            _line("12 a 30/nov", color="gray"),
+            _line("ATIVA", kind="pill"),
+        ],
+        desc_rs="R$ 46,22",
+        desc_pct="(41%)",
+        final="R$ 66,49",
+        recebe="R$\xa049,77",
+        reduzimos="3,40",
+        action="Alterar",
+        callback=(
+            "promotionType=smart_campaign&action=MODAL&scope=mlb&view_id=promos"
+            "&promoId=P-MLB18195022&offerId=OFFER-MLB3600558847-14473853245"
+        ),
+    )
+    html = _page("MLB3600558847", [row], [])
+    (p,) = parse_page(html, SELLER)
+    assert p.promo_name == "Com redução de tarifas"
+    assert p.badge == "BLACK FRIDAY"
+    assert p.vigencia == "12 a 30/nov"
+    assert p.status_chip == "ATIVA"
+    assert p.final_price == Decimal("66.49")
+    assert p.discount_value == Decimal("46.22")
+    assert p.meli_reduction == Decimal("3.40")
+    assert p.listing_type_label == "Premium"
+    assert p.promo_id == "P-MLB18195022"
+    assert p.api_promo_type == "SMART"
+
+
+def test_parse_5col_layout_lightning_slot_vigencia() -> None:
+    row = _row_5col(
+        [
+            _line("Oferta relâmpago", kind="default"),
+            _line("Para OFFSHOP", color="gray"),
+            _line("1/dez das 0 h às 12 h", color="gray"),
+        ],
+        desc_rs="R$ 6,96",
+        desc_pct="(36%)",
+        final="R$ 12,90",
+        recebe="R$\xa05,77",
+    )
+    (p,) = parse_page(_page("MLB6143715282", [row], []), SELLER)
+    assert p.vigencia == "1/dez das 0 h às 12 h"
+    assert p.badge is None
+    assert p.status_chip is None
+    assert p.final_price == Decimal("12.90")
+
+
+def test_parse_5col_layout_without_default_line_falls_back_to_first_text() -> None:
+    row = _row_5col(
+        [_line("Dezembro da OFFSHOP"), _line("1 a 31/dez", color="gray")],
+        desc_rs="R$ 184,10",
+        desc_pct="(41%)",
+        final="R$ 272,90",
+        recebe="R$\xa0165,11",
+    )
+    (p,) = parse_page(_page("MLB4406743011", [row], []), SELLER)
+    assert p.promo_name == "Dezembro da OFFSHOP"
+    assert p.final_price == Decimal("272.90")
