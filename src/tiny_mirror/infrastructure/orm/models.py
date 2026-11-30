@@ -2174,7 +2174,9 @@ class MLFlexFeeCalibrationORM(Base):
 class MLPanelPromoORM(Base):
     __tablename__ = "ml_panel_promos"
     __table_args__ = (
-        UniqueConstraint("mlb_id", "promo_name", name="uq_ml_panel_promos_mlb_name"),
+        UniqueConstraint(
+            "mlb_id", "promo_name", "promo_id", name="uq_ml_panel_promos_mlb_name_promo"
+        ),
         Index("ix_ml_panel_promos_mlb", "mlb_id"),
         Index("ix_ml_panel_promos_scraped", "scraped_at"),
         {

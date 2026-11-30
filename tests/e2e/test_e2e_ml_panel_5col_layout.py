@@ -59,3 +59,46 @@ async def test_5col_row_is_stored_with_final_price_in_place(live_db: None) -> No
     assert stored.discount_pct == Decimal("59")
     assert stored.final_price == Decimal("188.99")
     assert stored.you_receive == Decimal("99.63")
+
+
+@pytest.mark.asyncio
+async def test_smart_rows_sharing_a_name_are_all_stored(live_db: None) -> None:
+    def smart(promo_id: str, final: str) -> dict:
+        return _row_5col(
+            [_line("Nova proposta!"), _line("Com redução de tarifas", kind="default")],
+            desc_rs="R$ 270",
+            desc_pct="(60%)",
+            final=final,
+            recebe="R$\xa0110,88",
+            reduzimos="12,97",
+            callback=f"promotionType=smart_campaign&promoId={promo_id}&subType=ON_DEMAND",
+        )
+
+    promos = parse_page(
+        _page(FAKE_MLB, [smart("P-MLB18245144", "R$ 187"), smart("P-MLB18251072", "R$ 190")], []),
+        SELLER,
+    )
+    async with httpx.AsyncClient() as http:
+        service = MLPanelScrapeService(http, "/dev/null", SELLER.removeprefix("MLB"))
+        try:
+            await service._upsert(promos)
+            async with AsyncSessionLocal() as session:
+                stored = (
+                    await session.execute(
+                        text(
+                            "SELECT promo_id, final_price FROM ml_panel_promos "
+                            "WHERE mlb_id = :m ORDER BY promo_id"
+                        ),
+                        {"m": FAKE_MLB},
+                    )
+                ).all()
+        finally:
+            async with AsyncSessionLocal() as session:
+                await session.execute(
+                    text("DELETE FROM ml_panel_promos WHERE mlb_id = :m"), {"m": FAKE_MLB}
+                )
+                await session.commit()
+    assert [(r.promo_id, r.final_price) for r in stored] == [
+        ("P-MLB18245144", Decimal("187")),
+        ("P-MLB18251072", Decimal("190")),
+    ]
