@@ -412,8 +412,9 @@ async def test_run_sync_batch_failure_increments_failed_count(
     mock_ml_client: AsyncMock,
 ) -> None:
     mock_ml_client.list_all_item_ids = AsyncMock(return_value=(["MLB111", "MLB222"], 2, None))
-    # First batch raises; service logs and continues
+    # Batch and the one-by-one fallback both raise; service logs and continues
     mock_ml_client.batch_get_items = AsyncMock(side_effect=Exception("network error"))
+    mock_ml_client.get_item = AsyncMock(side_effect=Exception("network error"))
 
     mock_repo = AsyncMock()
     mock_sync_log_repo = AsyncMock()
@@ -651,3 +652,72 @@ async def test_run_sync_title_truncated_to_500_chars(
 
     listings_arg, _ = mock_repo.replace_all.call_args.args
     assert len(listings_arg[0]["title"]) == 500
+
+
+async def _run_with_mocks(service: MLListingSyncService) -> tuple[AsyncMock, AsyncMock]:
+    mock_repo = AsyncMock()
+    mock_sync_log_repo = AsyncMock()
+    mock_session = AsyncMock()
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=False)
+    with (
+        patch(
+            "tiny_mirror.services.ml_listing_sync_service.AsyncSessionLocal",
+            return_value=mock_session,
+        ),
+        patch(
+            "tiny_mirror.services.ml_listing_sync_service.MLListingRepository",
+            return_value=mock_repo,
+        ),
+        patch(
+            "tiny_mirror.services.ml_listing_sync_service.SyncLogRepository",
+            return_value=mock_sync_log_repo,
+        ),
+    ):
+        await service.run_sync(sync_log_id=7)
+    return mock_repo, mock_sync_log_repo
+
+
+async def test_run_sync_falls_back_to_single_items_when_multiget_fails(
+    service: MLListingSyncService,
+    mock_ml_client: AsyncMock,
+) -> None:
+    """Multiget 403 ResourceDeprecated (2026-11-30) must not drop the batch."""
+    mock_ml_client.list_all_item_ids = AsyncMock(
+        return_value=(["MLB4406743011", "MLB222"], 2, None)
+    )
+    mock_ml_client.batch_get_items = AsyncMock(side_effect=Exception("ML API error: 403"))
+    mock_ml_client.get_item = AsyncMock(
+        side_effect=[
+            _make_item("MLB4406743011", sku="3U-UNI-CXTRANSPARENTE-30L"),
+            _make_item("MLB222", sku="PROD-B"),
+        ]
+    )
+
+    mock_repo, mock_sync_log_repo = await _run_with_mocks(service)
+
+    listings_arg, _ = mock_repo.replace_all.call_args.args
+    assert [row["mlb_id"] for row in listings_arg] == ["MLB4406743011", "MLB222"]
+    assert listings_arg[0]["sku"] == "3U-UNI-CXTRANSPARENTE-30L"
+    mock_sync_log_repo.update_sync_log_complete.assert_awaited_once_with(
+        7, items_processed=2, items_failed=0
+    )
+
+
+async def test_run_sync_counts_only_items_that_fail_individually(
+    service: MLListingSyncService,
+    mock_ml_client: AsyncMock,
+) -> None:
+    mock_ml_client.list_all_item_ids = AsyncMock(return_value=(["MLB1", "MLB2"], 2, None))
+    mock_ml_client.batch_get_items = AsyncMock(side_effect=Exception("ML API error: 403"))
+    mock_ml_client.get_item = AsyncMock(
+        side_effect=[Exception("ML API error: 404"), _make_item("MLB2", sku="PROD-2")]
+    )
+
+    mock_repo, mock_sync_log_repo = await _run_with_mocks(service)
+
+    listings_arg, _ = mock_repo.replace_all.call_args.args
+    assert [row["mlb_id"] for row in listings_arg] == ["MLB2"]
+    mock_sync_log_repo.update_sync_log_complete.assert_awaited_once_with(
+        7, items_processed=1, items_failed=1
+    )
