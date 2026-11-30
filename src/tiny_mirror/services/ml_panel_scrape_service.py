@@ -355,6 +355,14 @@ def parse_page(html: str, seller_mlb: str) -> list[PanelPromo]:
             parsed = _parse_row(row, mlb)
             if parsed:
                 out.append(parsed)
+            # "Nova proposta para ganhar competitividade!" vem embutida numa linha
+            # inscrita: é outra campanha (SMART candidata, com a banca real).
+            suggested = row.get("suggestedDiscount")
+            if isinstance(suggested, dict):
+                proposal = _parse_row(suggested, mlb)
+                if proposal:
+                    proposal.is_suggested = True
+                    out.append(proposal)
     return out
 
 
@@ -419,10 +427,12 @@ class MLPanelScrapeService:
                 await session.execute(
                     text("DELETE FROM ml_panel_promos WHERE mlb_id = :m"), {"m": mlb}
                 )
-                # dedup por nome (o painel pode repetir a linha no box e no collapsible)
-                seen: dict[str, PanelPromo] = {}
+                # dedup por (nome, campanha): o painel pode repetir a linha no box e
+                # no collapsible, e várias SMART distintas dividem o mesmo nome
+                # genérico ("Com redução de tarifas")
+                seen: dict[tuple[str, str | None], PanelPromo] = {}
                 for p in rows:
-                    seen.setdefault(p.promo_name, p)
+                    seen.setdefault((p.promo_name, p.promo_id), p)
                 await session.execute(
                     pg_insert(MLPanelPromoORM),
                     [asdict(p) for p in seen.values()],

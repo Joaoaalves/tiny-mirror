@@ -423,3 +423,46 @@ def test_parse_5col_layout_without_default_line_falls_back_to_first_text() -> No
     (p,) = parse_page(_page("MLB4406743011", [row], []), SELLER)
     assert p.promo_name == "Dezembro da OFFSHOP"
     assert p.final_price == Decimal("272.90")
+
+
+def test_parse_page_reads_embedded_suggested_proposal() -> None:
+    # MLB4406743011 em 2026-11-30: a linha "Novembro da OFFSHOP" (ATIVA) traz
+    # embutida a SMART P-MLB18267030 com selo BLACK FRIDAY e banca R$ 12,87.
+    active = _row_5col(
+        [
+            _line("Novembro da OFFSHOP", kind="default"),
+            _line("1 a 30/nov", color="gray"),
+            _line("ATIVA", kind="pill"),
+        ],
+        desc_rs="R$ 184,10",
+        desc_pct="(40%)",
+        final="R$ 272,90",
+        recebe="R$\xa0165,11",
+        action="Alterar",
+    )
+    active["suggestedDiscount"] = _row_5col(
+        [
+            _line("Nova proposta para ganhar competitividade!"),
+            _line("BLACK FRIDAY", kind="pill", color="white"),
+            _line("13 a 30/nov", color="gray"),
+        ],
+        desc_rs="R$ 268,01",
+        desc_pct="(59%)",
+        final="R$ 188,99",
+        recebe="R$\xa0112,50",
+        reduzimos="12,87",
+        action="Melhorar",
+        callback=(
+            "promotionType=smart_campaign&action=MODAL&promoId=P-MLB18267030"
+            "&offerId=CANDIDATE-MLB4406743011-77830405401&subType=ON_DEMAND"
+        ),
+    )
+    active_row, proposal = parse_page(_page("MLB4406743011", [active], []), SELLER)
+    assert active_row.promo_name == "Novembro da OFFSHOP"
+    assert active_row.status_chip == "ATIVA"
+    assert proposal.is_suggested is True
+    assert proposal.promo_id == "P-MLB18267030"
+    assert proposal.api_promo_type == "SMART"
+    assert proposal.final_price == Decimal("188.99")
+    assert proposal.meli_reduction == Decimal("12.87")
+    assert proposal.status_chip is None

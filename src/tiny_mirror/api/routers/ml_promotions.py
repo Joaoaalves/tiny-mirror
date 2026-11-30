@@ -2073,6 +2073,24 @@ async def list_active_promotions(
     return out
 
 
+def _find_panel_row(
+    mlb_ids: list[str],
+    promotion_id: str | None,
+    norm_name: str,
+    panel_by_pid: dict[tuple[str, str], Any],
+    panel_by_key: dict[tuple[str, str], Any],
+) -> Any:
+    """Linha do painel de uma candidata: o anúncio e depois os gêmeos vinculados
+    (catálogo↔tradicional dividem campanha; o painel pode listar só um). Em cada
+    um, o id da campanha vence o nome."""
+    for mlb_id in mlb_ids:
+        if promotion_id and (mlb_id, promotion_id) in panel_by_pid:
+            return panel_by_pid[(mlb_id, promotion_id)]
+        if (mlb_id, norm_name) in panel_by_key:
+            return panel_by_key[(mlb_id, norm_name)]
+    return None
+
+
 @router.get("/promotions/available", response_model=list[DecisionOut])
 async def list_available_promotions(
     session: AsyncSession = Depends(db_session),
@@ -2156,9 +2174,15 @@ async def list_available_promotions(
     linked_of: dict[str, list[str]] = {r[0]: list(r[2] or []) for r in listing_rows}
 
     panel_by_key: dict[tuple[str, str], Any] = {}
+    # O painel expõe o id da campanha no botão de ação (P-MLB…/C-MLB…), o mesmo
+    # promotion_id da API. Casar por ele vence o nome: as SMART aparecem no painel
+    # só como "Com redução de tarifas" e a DEAL como "Black Friday".
+    panel_by_pid: dict[tuple[str, str], Any] = {}
     panel_lightning: dict[str, Any] = {}
     for pr in panel_rows:
         panel_by_key[(pr["mlb_id"], _norm_name(pr["promo_name"]))] = pr
+        if pr["promo_id"]:
+            panel_by_pid[(pr["mlb_id"], pr["promo_id"])] = pr
         # LIGHTNING não tem nome no espelho; no painel chama "Oferta relâmpago"
         if "relâmpago" in _norm_name(pr["promo_name"]) or "relampago" in _norm_name(
             pr["promo_name"]
@@ -2179,14 +2203,13 @@ async def list_available_promotions(
             None,
         )
         # Painel vence quando existe (preço + banca frescos do painel do vendedor)
-        panel = panel_by_key.get((r["mlb_id"], _norm_name(r["name"])))
-        if panel is None:
-            # gêmeo vinculado (catálogo↔tradicional): mesma campanha, painel pode
-            # listar só um dos dois — o valor vale pros dois
-            for linked in linked_of.get(r["mlb_id"], []):
-                panel = panel_by_key.get((linked, _norm_name(r["name"])))
-                if panel is not None:
-                    break
+        panel = _find_panel_row(
+            [r["mlb_id"], *linked_of.get(r["mlb_id"], [])],
+            r["promotion_id"],
+            _norm_name(r["name"]),
+            panel_by_pid,
+            panel_by_key,
+        )
         if panel is None and ptype == "LIGHTNING":
             panel = panel_lightning.get(r["mlb_id"]) or next(
                 (
@@ -2267,14 +2290,11 @@ async def list_available_promotions(
     # pending, que não entram em `rows` (são Inscritas). Sem isto, inscrever uma
     # panel-only duplicava: a started ia pra Inscritas e a sintética continuava
     # em Disponíveis (incidente Inverno/MLB3709682777, 2026-07-10).
-    mirror_known = {
-        (m, _norm_name(n))
-        for m, n in (
-            await session.execute(
-                text("SELECT mlb_id, name FROM ml_promotions WHERE name IS NOT NULL")
-            )
-        ).all()
-    }
+    mirror_promos = (
+        await session.execute(text("SELECT mlb_id, name, promotion_id FROM ml_promotions"))
+    ).all()
+    mirror_known = {(m, _norm_name(n)) for m, n, _ in mirror_promos if n is not None}
+    mirror_known_pids = {(m, pid) for m, _, pid in mirror_promos if pid is not None}
     # Chips do painel (ATIVA/PROGRAMADA) por (mlb, nome) — se QUALQUER gêmeo já
     # mostra chip, a campanha está inscrita no par (gêmeos dividem campanha).
     panel_chipped = {
@@ -2282,17 +2302,21 @@ async def list_available_promotions(
     }
     listing_orig = {r["mlb_id"]: r["original_price"] for r in rows}
     synth_id = -1
+    emitted_keys: set[tuple[str, str]] = set()
     for pr in panel_rows:
         key = (pr["mlb_id"], _norm_name(pr["promo_name"]))
         is_lightning_panel = "relâmpago" in key[1] or "relampago" in key[1]
-        if key in matched_keys:
+        if key in matched_keys or key in emitted_keys:
             continue
         if is_lightning_panel and (pr["mlb_id"], "__lightning__") in matched_keys:
             continue
         # espelho conhece a campanha (qualquer estado) neste MLB ou num gêmeo →
         # ou é candidata (overlay cuida) ou está inscrita (Inscritas cuida)
-        twin_keys = [key] + [(linked, key[1]) for linked in linked_of.get(pr["mlb_id"], [])]
+        twin_mlbs = [pr["mlb_id"], *linked_of.get(pr["mlb_id"], [])]
+        twin_keys = [(m, key[1]) for m in twin_mlbs]
         if any(k in mirror_known for k in twin_keys):
+            continue
+        if pr["promo_id"] and any((m, pr["promo_id"]) in mirror_known_pids for m in twin_mlbs):
             continue
         # chip ATIVA/PROGRAMADA em qualquer gêmeo = par já inscrito
         if any(k in panel_chipped for k in twin_keys):
@@ -2365,6 +2389,7 @@ async def list_available_promotions(
                 panel_scraped_at=pr["scraped_at"],
             )
         )
+        emitted_keys.add(key)
         synth_id -= 1
     return out
 
