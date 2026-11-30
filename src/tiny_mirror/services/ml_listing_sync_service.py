@@ -48,14 +48,27 @@ class MLListingSyncService:
             try:
                 items = await self._ml.batch_get_items(batch)
             except Exception as exc:
+                # 2026-11-30: o multiget /items?ids= passou a responder 403
+                # "ResourceDeprecated" em parte dos lotes (104/704 anúncios caíram
+                # do espelho, que é substituído inteiro a cada sync). /items/{id}
+                # segue respondendo — busca o lote item a item.
                 logger.warning(
-                    "ML batch item fetch failed, skipping batch",
+                    "ML batch item fetch failed, fetching items one by one",
                     offset=i,
                     batch_size=len(batch),
                     error=str(exc),
                 )
-                items_failed += len(batch)
-                continue
+                items = []
+                for mlb_id in batch:
+                    try:
+                        items.append(await self._ml.get_item(mlb_id))
+                    except Exception as item_exc:
+                        logger.warning(
+                            "ML item fetch failed, listing skipped",
+                            mlb_id=mlb_id,
+                            error=str(item_exc),
+                        )
+                        items_failed += 1
 
             for item in items:
                 mlb_id = item.get("id") or ""
