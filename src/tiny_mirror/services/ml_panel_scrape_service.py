@@ -165,32 +165,69 @@ def _texts_in_order(node: Any) -> list[tuple[str, str]]:
     return out
 
 
+def _parse_name_column(col: Any, p: PanelPromo) -> None:
+    """Layout de 5 colunas (visto em 2026-11-28): a coluna 0 junta pills, nome,
+    vigência e chip. O nome é a linha ``type == "default"``; pills e o cabeçalho
+    "Nova proposta!" que vêm antes dele são selo, nunca o nome."""
+    lines = col.get("lines") if isinstance(col, dict) else None
+    for line in lines or []:
+        if not isinstance(line, dict):
+            continue
+        content = ((line.get("primaryText") or {}).get("content") or "").strip()
+        if not content:
+            continue
+        if content in _STATUS_CHIPS:
+            p.status_chip = content
+        elif line.get("type") == "default" and not p.promo_name:
+            p.promo_name = content
+        elif not p.promo_name:
+            if "proposta" in content.lower():
+                p.is_suggested = True
+            if p.badge is None:
+                p.badge = content
+        elif p.vigencia is None and any(ch.isdigit() for ch in content):
+            p.vigencia = content
+    if not p.promo_name:
+        texts = [v.strip() for _, v in _texts_in_order(col) if v.strip()]
+        p.promo_name = texts[0] if texts else ""
+
+
 def _parse_row(row: dict[str, Any], mlb_id: str) -> PanelPromo | None:
     """Uma linha de promoção (box ou collapsible) → PanelPromo.
 
-    Colunas observadas: [0] nome (+badge), [1] vigência (+chip de estado),
-    [2] desconto "R$ X" "(Y%)" (+"Desconto sugerido"), [3] preço final,
-    [4] você recebe + detalhe de custos (+"Reduzimos R$ X"), [5] ação.
-    Parser posicional por coluna com regex — resiliente a linhas a mais.
+    Dois layouts do painel, ambos posicionais por coluna:
+    - 6 colunas (até nov/2026): [0] nome (+badge), [1] vigência (+chip),
+      [2] desconto, [3] preço final, [4] você recebe + custos, [5] ação.
+    - 5 colunas (desde 2026-11-28): [0] pills + nome + vigência + chip,
+      [1] desconto "R$ X" "(Y%)", [2] preço final, [3] você recebe + custos
+      (+"Reduzimos R$ X"), [4] ação.
+    Ler o layout novo com os índices do antigo gravava o preço final como
+    desconto e o "você recebe" como preço final.
     """
     cols = row.get("columns") or []
     if not cols:
         return None
     p = PanelPromo(mlb_id=mlb_id, promo_name="", is_coupon=bool(row.get("isCoupon")))
 
-    c0 = [v for _, v in _texts_in_order(cols[0])] if len(cols) > 0 else []
-    if not c0:
-        return None
-    p.promo_name = c0[0].strip()
-    if len(c0) > 1:
-        p.badge = c0[1].strip() or None
-
-    for _, v in _texts_in_order(cols[1]) if len(cols) > 1 else []:
-        vv = v.strip()
-        if vv in _STATUS_CHIPS:
-            p.status_chip = vv
-        elif _VIGENCIA_RE.search(vv):
-            p.vigencia = vv
+    legacy = len(cols) >= 6
+    if legacy:
+        c0 = [v for _, v in _texts_in_order(cols[0])]
+        if not c0:
+            return None
+        p.promo_name = c0[0].strip()
+        if len(c0) > 1:
+            p.badge = c0[1].strip() or None
+        for _, v in _texts_in_order(cols[1]):
+            vv = v.strip()
+            if vv in _STATUS_CHIPS:
+                p.status_chip = vv
+            elif _VIGENCIA_RE.search(vv):
+                p.vigencia = vv
+    else:
+        _parse_name_column(cols[0], p)
+        if not p.promo_name:
+            return None
+        cols = [cols[0], None, *cols[1:]]
 
     if len(cols) > 2:
         c2 = [v for _, v in _texts_in_order(cols[2])]
