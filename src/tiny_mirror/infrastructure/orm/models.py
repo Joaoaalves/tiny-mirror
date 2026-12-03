@@ -107,6 +107,12 @@ class ProductORM(Base):
         Index("ix_products_brand_name", "brand_name"),
         Index("ix_products_manual_status", "manual_status"),
         Index("ix_products_sku", "sku"),
+        Index(
+            "uq_products_sku",
+            "sku",
+            unique=True,
+            postgresql_where=text("situation IN ('A','I') AND sku <> ''"),
+        ),
         {
             "comment": (
                 "Mirror of all products from Tiny ERP. Products of type K (kit) have "
@@ -130,9 +136,9 @@ class ProductORM(Base):
     sku: Mapped[str] = mapped_column(
         String(100),
         nullable=False,
-        unique=True,
         comment=(
-            "Stock Keeping Unit code. Unique identifier used in orders and stock " "management."
+            "Stock Keeping Unit code used in orders and stock management. Unique among "
+            "active/inactive products; blank ('') when the product has no code in Tiny."
         ),
     )
     description: Mapped[str] = mapped_column(Text, nullable=False)
@@ -458,6 +464,7 @@ class StockORM(Base):
     __tablename__ = "stock"
     __table_args__ = (
         Index("ix_stock_sku", "sku"),
+        Index("uq_stock_sku", "sku", unique=True, postgresql_where=text("sku <> ''")),
         Index(
             "ix_stock_available",
             "available",
@@ -481,7 +488,7 @@ class StockORM(Base):
         autoincrement=False,
     )
     product_name: Mapped[str | None] = mapped_column(Text, nullable=True)
-    sku: Mapped[str] = mapped_column(String(100), nullable=False, unique=True)
+    sku: Mapped[str] = mapped_column(String(100), nullable=False)
     unit: Mapped[str | None] = mapped_column(String(20), nullable=True)
     balance: Mapped[Decimal] = mapped_column(
         Numeric(10, 2), nullable=False, server_default=text("0")
