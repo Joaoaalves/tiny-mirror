@@ -1,5 +1,5 @@
-"""Live read of the item data the fee calibration needs (category, listing type
-and package size) through ``GET /items/bulk``.
+"""Live read of what the fee calibration needs: item data through
+``GET /items/bulk`` and the commission edges from ``listing_prices``.
 
 Skipped when ML_CLIENT_ID is not configured. Read-only on ML.
 """
@@ -42,7 +42,14 @@ async def test_live_calibration_reads_every_active_listing(live_db: None, live_r
             ml_initial_refresh_token=settings.ml_refresh_token,
         )
         await tokens.validate_on_startup()
-        meta = await FlexFeeCalibrationService(tokens, http, settings.ml_user_id)._item_meta(mlbs)
+        service = FlexFeeCalibrationService(tokens, http, settings.ml_user_id)
+        meta = await service._item_meta(mlbs)
 
-    assert set(meta) == set(mlbs)
-    assert all(item["cat"] and item["lt"] for item in meta.values())
+        assert set(meta) == set(mlbs)
+        assert all(item["cat"] and item["lt"] for item in meta.values())
+
+        cat, lt = meta[mlbs[0]]["cat"], meta[mlbs[0]]["lt"]
+        for band in await service._commission_schedule(cat, lt) or []:
+            assert await service._nominal_pct(max(band["min"], 12), cat, lt) == band["pct"]
+            if band["max"] is not None:
+                assert await service._nominal_pct(band["max"], cat, lt) == band["pct"]
