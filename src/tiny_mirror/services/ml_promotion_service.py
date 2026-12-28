@@ -54,6 +54,14 @@ _ML_WRITE_MAX_RATE_RETRIES = 3
 # 409 on this read is ML's "internal capacity constraints, try again shortly".
 _ML_READ_TRANSIENT_STATUSES = frozenset({408, 409, 425, 429})
 _ML_READ_RETRY_DELAYS = (0.7, 2.0)
+# ML applies writes asynchronously; reading sooner misses an accepted one.
+_ML_CONFIRM_DELAY_SECONDS = 3.0
+
+
+def is_ml_accepted(status_code: int | None) -> bool:
+    """``None`` means ML never answered: the write may or may not have happened, so
+    it is not a success."""
+    return status_code is not None and 200 <= status_code < 400
 
 
 def _is_listing_without_promotions(status_code: int, body: str) -> bool:
@@ -713,13 +721,58 @@ class MLPromotionService:
         # All transport + 401-retry + rich request/response logging lives in
         # _ml_write. We persist a bounded TEXT snippet on the row
         # (ml_apply_response) so keep that contract here.
-        result = await self._ml_write("POST", mlb_id, op="apply", body=body, timeout=20.0)
+        result = await self._write_enrollment("POST", mlb_id, op="apply", body=body, timeout=20.0)
         snippet = (result["raw"] or "")[:2000]
         return {
             "status": "ok" if result["ok"] else "failed",
             "status_code": result["status_code"],
             "response": snippet,
         }
+
+    async def _write_enrollment(
+        self, method: str, mlb_id: str, *, op: str, body: dict[str, Any], timeout: float = 30.0
+    ) -> dict[str, Any]:
+        """``_ml_write`` for writes that leave the listing enrolled. When ML does not
+        answer, checks whether the enrollment went through before calling it a failure."""
+        result = await self._ml_write(method, mlb_id, op=op, body=body, timeout=timeout)
+        if result["error"] != "transport":
+            return result
+        await asyncio.sleep(_ML_CONFIRM_DELAY_SECONDS)
+        is_enrolled = await self._is_enrolled(mlb_id, body)
+        logger.warning("ml_write.unanswered", op=op, mlb_id=mlb_id, is_enrolled=is_enrolled)
+        if is_enrolled:
+            message = "O Mercado Livre não respondeu, mas a inscrição foi confirmada na consulta."
+            return {
+                **result,
+                "ok": True,
+                "status_code": 200,
+                "response": {"status": "confirmed_by_read", "message": message},
+                "raw": message,
+                "error": None,
+            }
+        message = (
+            "O Mercado Livre não respondeu e a inscrição não foi confirmada. "
+            "Confira o anúncio antes de tentar de novo."
+        )
+        return {**result, "response": message, "raw": message}
+
+    async def _is_enrolled(self, mlb_id: str, body: dict[str, Any]) -> bool:
+        try:
+            promos = await self.fetch_eligible_promos(mlb_id)
+        except MLPromotionsReadError:
+            return False
+        for status in ("started", "pending"):
+            offer = self._find_offer(
+                promos,
+                body["promotion_type"],
+                status=status,
+                promotion_id=body.get("promotion_id"),
+            )
+            if offer is None:
+                continue
+            price = body.get("deal_price")
+            return price is None or abs(float(offer.get("price") or 0) - float(price)) < 0.02
+        return False
 
     @staticmethod
     def _floor_violation_reason(decision: Any) -> str | None:
@@ -857,6 +910,18 @@ class MLPromotionService:
             return p
         return None
 
+    @staticmethod
+    def _has_several_campaigns(
+        promos: list[dict[str, Any]], promotion_type: str, *, status: str
+    ) -> bool:
+        campaigns = {
+            p.get("id")
+            for p in promos
+            if (p.get("type") or "").upper() == (promotion_type or "").upper()
+            and (p.get("status") or "").lower() == status
+        }
+        return len(campaigns) > 1
+
     async def enroll_offer(
         self, *, mlb_id: str, promotion_type: str, promotion_id: str | None = None
     ) -> dict[str, Any]:
@@ -878,15 +943,26 @@ class MLPromotionService:
         # inscrito faz o ML responder "Candidate not valid". Isso acontecia quando
         # o ML auto-inscrevia o SMART (candidate→started) e o espelho ainda
         # mostrava "Ativar".
+        if promotion_id is None and self._has_several_campaigns(
+            promos, promotion_type, status="candidate"
+        ):
+            return {
+                "status_code": None,
+                "response": (
+                    f"{mlb_id} tem mais de uma oferta {promotion_type} disponível. "
+                    "Informe qual campanha aceitar."
+                ),
+                "sent_body": None,
+            }
         candidate = self._find_offer(
             promos, promotion_type, status="candidate", promotion_id=promotion_id
-        ) or self._find_offer(promos, promotion_type, status="candidate")
+        )
         if candidate is None:
             # Já está ATIVA (started)? Trata como sucesso/no-op em vez de reenviar
             # (que daria "Candidate not valid").
             already = self._find_offer(
                 promos, promotion_type, status="started", promotion_id=promotion_id
-            ) or self._find_offer(promos, promotion_type, status="started")
+            )
             if already is not None:
                 return {
                     "status_code": 200,
@@ -910,7 +986,7 @@ class MLPromotionService:
         if offer_ref:
             body["offer_id"] = offer_ref
 
-        result = await self._ml_write("POST", mlb_id, op="enroll_offer", body=body, timeout=30.0)
+        result = await self._write_enrollment("POST", mlb_id, op="enroll_offer", body=body)
         return {
             "status_code": result["status_code"],
             "response": result["response"],
@@ -928,11 +1004,19 @@ class MLPromotionService:
             promos = await self.fetch_eligible_promos(mlb_id)
         except MLPromotionsReadError as exc:
             return {"status_code": None, "response": exc.message}
-        offer = (
-            self._find_offer(promos, promotion_type, status="started", promotion_id=promotion_id)
-            or self._find_offer(promos, promotion_type, promotion_id=promotion_id)
-            or self._find_offer(promos, promotion_type)
-        )
+        if promotion_id is None and self._has_several_campaigns(
+            promos, promotion_type, status="started"
+        ):
+            return {
+                "status_code": None,
+                "response": (
+                    f"{mlb_id} está em mais de uma campanha {promotion_type}. "
+                    "Informe de qual campanha sair."
+                ),
+            }
+        offer = self._find_offer(
+            promos, promotion_type, status="started", promotion_id=promotion_id
+        ) or self._find_offer(promos, promotion_type, promotion_id=promotion_id)
         offer_ref = (offer.get("ref_id") or offer.get("offer_id")) if offer else None
         pid = (offer.get("id") if offer else None) or promotion_id
         return await self.exit_promotion(
@@ -999,9 +1083,7 @@ class MLPromotionService:
             "start_date": start_date,
             "finish_date": finish_date,
         }
-        result = await self._ml_write(
-            "POST", mlb_id, op="create_price_discount", body=body, timeout=30.0
-        )
+        result = await self._write_enrollment("POST", mlb_id, op="create_price_discount", body=body)
         return {"status_code": result["status_code"], "response": result["response"]}
 
     async def edit_promotion_price(
@@ -1027,9 +1109,7 @@ class MLPromotionService:
         }
         if promotion_id is not None:
             body["promotion_id"] = promotion_id
-        result = await self._ml_write(
-            "PUT", mlb_id, op="edit_promotion_price", body=body, timeout=30.0
-        )
+        result = await self._write_enrollment("PUT", mlb_id, op="edit_promotion_price", body=body)
         return {"status_code": result["status_code"], "response": result["response"]}
 
     async def modify_promotion(
@@ -1053,9 +1133,7 @@ class MLPromotionService:
         }
         if promotion_id is not None:
             body["promotion_id"] = promotion_id
-        result = await self._ml_write(
-            "POST", mlb_id, op="modify_promotion", body=body, timeout=30.0
-        )
+        result = await self._write_enrollment("POST", mlb_id, op="modify_promotion", body=body)
         return {"status_code": result["status_code"], "response": result["response"]}
 
     # -- ML promotions ----------------------------------------------------
