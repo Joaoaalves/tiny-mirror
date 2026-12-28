@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tiny_mirror.api.dependencies import db_session
 from tiny_mirror.config import settings
 from tiny_mirror.database import AsyncSessionLocal
+from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.infrastructure.repositories.ml_listing_repository import (
     MLListingRepository,
 )
@@ -1317,10 +1318,11 @@ async def ml_live(
         promos_raw = await service.fetch_eligible_promos(mlb_id)
     except Exception as exc:  # pragma: no cover — rede
         logger.warning("ml_live.promos_failed", mlb_id=mlb_id, error=str(exc))
-        promos_raw = []
+        promos_raw = None
     return {
         "mlb_id": mlb_id,
         "item": item,
+        "promos_read": promos_raw is not None,
         "promos": [
             {
                 "type": p.get("type"),
@@ -1330,7 +1332,7 @@ async def ml_live(
                 "price": p.get("price"),
                 "name": p.get("name"),
             }
-            for p in promos_raw
+            for p in promos_raw or []
         ],
     }
 
@@ -1947,7 +1949,7 @@ async def promotions_board(
             "  p.seller_percentage, p.start_date, p.finish_date, p.enrolled_at, "
             "  c.max_seller_share_pct AS cap_pct, c.margin_floor_price AS floor_price "
             "FROM ml_listings l "
-            "LEFT JOIN ml_promotions p ON p.mlb_id = l.mlb_id "
+            "LEFT JOIN ml_promotions p ON p.mlb_id = l.mlb_id AND p.status <> 'finished' "
             "LEFT JOIN ml_promo_caps c ON c.mlb_id = l.mlb_id "
             "WHERE l.status = ANY(:st) "
             "ORDER BY l.sku NULLS LAST, l.mlb_id, p.promotion_type"
@@ -2117,7 +2119,7 @@ async def list_available_promotions(
                     # 'started' E 'pending' = INSCRITO (pending = programado, campanha
                     # futura). Disponível é só 'candidate'. Sem isto, a Julho programada
                     # aparecia errada em Disponíveis em vez de Inscritas.
-                    "WHERE p.status NOT IN ('started', 'pending') "
+                    "WHERE p.status NOT IN ('started', 'pending', 'finished') "
                     # PRICE_DISCOUNT candidate é só "você PODE criar um desconto" (o
                     # ML retorna pra quase todo anúncio) — não é promoção que o ML
                     # oferece, então não polui Disponíveis. Criar desconto tem fluxo
@@ -2291,7 +2293,9 @@ async def list_available_promotions(
     # panel-only duplicava: a started ia pra Inscritas e a sintética continuava
     # em Disponíveis (incidente Inverno/MLB3709682777, 2026-07-10).
     mirror_promos = (
-        await session.execute(text("SELECT mlb_id, name, promotion_id FROM ml_promotions"))
+        await session.execute(
+            text("SELECT mlb_id, name, promotion_id FROM ml_promotions WHERE status <> 'finished'")
+        )
     ).all()
     mirror_known = {(m, _norm_name(n)) for m, n, _ in mirror_promos if n is not None}
     mirror_known_pids = {(m, pid) for m, _, pid in mirror_promos if pid is not None}
@@ -2528,6 +2532,7 @@ async def list_no_decisions(
                     # Sem nenhuma promoção REAL (ativa ou oferta de campanha).
                     "AND NOT EXISTS (SELECT 1 FROM ml_promotions p WHERE p.mlb_id = l.mlb_id "
                     "  AND p.promotion_type <> 'SELLER_COUPON_CAMPAIGN' "
+                    "  AND p.status <> 'finished' "
                     "  AND NOT (p.promotion_type = 'PRICE_DISCOUNT' AND p.status = 'candidate')) "
                     "ORDER BY l.sku NULLS LAST, l.mlb_id LIMIT :lim"
                 ),
@@ -3325,9 +3330,10 @@ async def migrate_campaign(
             text(
                 # origem inscrita = started OU pending (pending = campanha programada,
                 # ex.: Julho antes de 01/07) — sem o pending, migrar A PARTIR do Julho
-                # pegaria preço nenhum.
+                # pegaria preço nenhum. finished = origem que acabou de encerrar.
                 "SELECT mlb_id, price FROM ml_promotions WHERE promotion_id = :src "
-                "AND status IN ('started', 'pending') AND price IS NOT NULL AND price > 0"
+                "AND status IN ('started', 'pending', 'finished') "
+                "AND price IS NOT NULL AND price > 0"
             ),
             {"src": body.source_promotion_id},
         )
@@ -3415,6 +3421,12 @@ async def migrate_campaign(
         return "ok"
 
     async def _classify(mlb: str) -> tuple[str, float] | None:
+        try:
+            return await _classify_by_reading(mlb)
+        except MLPromotionsReadError:
+            return ("unstable", 0.0)
+
+    async def _classify_by_reading(mlb: str) -> tuple[str, float] | None:
         price = src_price[mlb]
         async with sem:
             c1 = _snapshot(await service.fetch_eligible_promos(mlb), price)
@@ -4076,6 +4088,7 @@ async def exit_promotion_endpoint(
 
     clean = 0
     removed = False
+    seen_enrolled = False
     for _ in range(8):
         await asyncio.sleep(2.0)
         try:
@@ -4084,6 +4097,7 @@ async def exit_promotion_endpoint(
             continue
         if _still_in(promos):
             clean = 0
+            seen_enrolled = True
             await service.exit_promotion(
                 mlb_id=body.mlb_id, promotion_type=body.promo_type, promotion_id=body.promo_id
             )
@@ -4105,6 +4119,9 @@ async def exit_promotion_endpoint(
             detail=(
                 "Não foi possível remover a promoção: o Mercado Livre segue mostrando "
                 "o anúncio inscrito após várias tentativas. Tente de novo em instantes."
+                if seen_enrolled
+                else "O pedido de saída foi enviado, mas o Mercado Livre não respondeu à "
+                "conferência. Confira em alguns minutos se o anúncio saiu da promoção."
             ),
         )
     # Saída CONFIRMADA no ML (3 leituras seguidas) → sucesso.

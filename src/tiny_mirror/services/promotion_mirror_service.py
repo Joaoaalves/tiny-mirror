@@ -7,16 +7,20 @@ por aqui.
 
 Mantém o espelho = estado ATUAL do ML: a cada sync de um anúncio, faz upsert das
 promos retornadas e APAGA as que o ML não retorna mais (campanha encerrada).
+Se o ML não responde (``MLPromotionsReadError``), as linhas ficam como estão.
+As que nós inscrevemos não são apagadas: viram ``finished`` depois do fim, porque a
+migração de campanha usa o preço delas como origem.
 Alimentado por: webhook do ML (tempo real, por MLB), reconcile diário, e as
 nossas próprias ações de escrita.
 """
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import case, delete, func, text
+from sqlalchemy import and_, case, delete, func, not_, or_, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +28,11 @@ from tiny_mirror.infrastructure.orm.models import MLPromotionORM
 from tiny_mirror.services.ml_promotion_service import MLPromotionService, _parse_iso_dt, _to_dec
 
 logger = structlog.get_logger(__name__)
+
+FINISHED = "finished"
+_ENROLLED_STATUSES = ("started", "pending")
+# ML takes minutes to show an enrollment. Past this, what it answers wins over our mark.
+_ENROLLMENT_LAG = timedelta(days=2)
 
 
 def promo_to_row(mlb_id: str, sku: str | None, p: dict[str, Any]) -> dict[str, Any]:
@@ -82,7 +91,7 @@ class PromotionMirrorService:
                 text("SELECT mlb_id, sku FROM ml_listings WHERE status IN ('active', 'paused')")
             )
         ).all()
-        stats = {"mlbs": 0, "promos": 0, "errors": 0}
+        stats = {"mlbs": 0, "promos": 0, "errors": 0, "finished": 0}
         # Cache de datas de campanha por promotion_id — campanhas são poucas e
         # compartilhadas por muitos anúncios, então busca cada uma UMA vez.
         date_cache: dict[str, tuple[Any, Any]] = {}
@@ -96,9 +105,25 @@ class PromotionMirrorService:
             except Exception as exc:  # pragma: no cover — rede
                 stats["errors"] += 1
                 logger.debug("promotion_mirror_sync_failed", mlb_id=mlb_id, error=str(exc))
+        stats["finished"] = await self.finish_ended(session)
         await session.commit()
         logger.info("promotion_mirror_sync_all_done", **stats)
         return stats
+
+    async def finish_ended(self, session: AsyncSession) -> int:
+        """Retire promotions whose end date passed, on every listing (closed ones are
+        never read again). The one-day margin covers end dates ML sends without a
+        timezone. NÃO commita."""
+        result = await session.execute(
+            update(MLPromotionORM)
+            .where(
+                MLPromotionORM.status != FINISHED,
+                MLPromotionORM.finish_date < func.now() - timedelta(days=1),
+            )
+            .values(status=FINISHED, updated_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
 
     async def _reconcile_mlb(
         self,
@@ -117,6 +142,10 @@ class PromotionMirrorService:
                 )
             ).scalar_one_or_none()
 
+        is_protected = and_(
+            MLPromotionORM.enrolled_at > func.now() - _ENROLLMENT_LAG,
+            MLPromotionORM.status != FINISHED,
+        )
         seen: set[str] = set()
         for p in promos:
             row = promo_to_row(mlb_id, sku, p)
@@ -141,17 +170,16 @@ class PromotionMirrorService:
                         # preço: o ML demora/flapa pra mostrar 'started' no eligible, e
                         # o eligible do DEAL vem com price=0 — então NÃO deixamos o
                         # AS-IS rebaixar p/ 'candidate' nem zerar o preço que a gente
-                        # fixou no enroll/modify (era o "R$ 0,00" que ressurgia). O
-                        # enrolled_at em si nunca é tocado pelo sync.
+                        # fixou no enroll/modify (era o "R$ 0,00" que ressurgia).
                         # Inscrição nossa (enrolled_at): resiste só ao DOWNGRADE p/
                         # 'candidate' (lag do eligible). Se o ML retorna started/pending
                         # (ambos = inscrito; pending = programado p/ campanha futura), usa
                         # o do ML — senão um 'started' travado escondia o 'pending'.
                         "status": (
                             row["status"]
-                            if row["status"] in ("started", "pending")
+                            if row["status"] in _ENROLLED_STATUSES
                             else case(
-                                (MLPromotionORM.enrolled_at.isnot(None), MLPromotionORM.status),
+                                (is_protected, MLPromotionORM.status),
                                 else_=row["status"],
                             )
                         ),
@@ -163,10 +191,29 @@ class PromotionMirrorService:
                             row["price"]
                             if (row["price"] is not None and row["price"] != 0)
                             else case(
-                                (MLPromotionORM.enrolled_at.isnot(None), MLPromotionORM.price),
+                                (is_protected, MLPromotionORM.price),
                                 else_=row["price"],
                             )
                         ),
+                        # Uma promo encerrada que volta (o desconto individual reusa a
+                        # mesma chave) é uma oferta nova: a inscrição antiga não vale.
+                        "enrolled_at": case(
+                            (MLPromotionORM.status == FINISHED, None),
+                            else_=MLPromotionORM.enrolled_at,
+                        ),
+                        # Data que o ML não informou agora não apaga a que já temos;
+                        # sem ela a promoção nunca seria encerrada.
+                        **{
+                            field: (
+                                getattr(MLPromotionORM, field)
+                                if row["promotion_id"]
+                                else case(
+                                    (is_protected, getattr(MLPromotionORM, field)), else_=None
+                                )
+                            )
+                            for field in ("start_date", "finish_date")
+                            if row[field] is None
+                        },
                         "last_seen_at": func.now(),
                         "updated_at": func.now(),
                     },
@@ -174,23 +221,25 @@ class PromotionMirrorService:
             )
             await session.execute(stmt)
 
-        # Apaga as promos que o ML não retorna mais para este anúncio — MENOS as
-        # que NÓS inscrevemos (enrolled_at): o eligible pode flapar e sumir com a
-        # promo por um momento; não queremos perder a inscrição por causa disso. O
-        # exit limpa enrolled_at, aí a limpeza volta a valer.
-        if seen:
-            await session.execute(
-                delete(MLPromotionORM).where(
-                    MLPromotionORM.mlb_id == mlb_id,
-                    MLPromotionORM.promo_key.notin_(seen),
-                    MLPromotionORM.enrolled_at.is_(None),
-                )
+        # Apaga as promos que o ML não retorna mais para este anúncio. As que NÓS
+        # inscrevemos só saem depois de sumirem por mais que o atraso normal do ML
+        # (o eligible pisca), e as encerradas ficam para ``finish_ended``. raw={} são
+        # campanhas só do painel, que a API nunca lista: quem as limpa é o scraper.
+        is_ours_still_valid = and_(
+            MLPromotionORM.enrolled_at.isnot(None),
+            or_(
+                MLPromotionORM.last_seen_at > func.now() - _ENROLLMENT_LAG,
+                func.coalesce(MLPromotionORM.finish_date < func.now(), False),
+                MLPromotionORM.raw == text("'{}'::jsonb"),
+            ),
+        )
+        await session.execute(
+            delete(MLPromotionORM)
+            .where(
+                MLPromotionORM.mlb_id == mlb_id,
+                MLPromotionORM.promo_key.notin_(seen),
+                not_(is_ours_still_valid),
             )
-        else:
-            await session.execute(
-                delete(MLPromotionORM).where(
-                    MLPromotionORM.mlb_id == mlb_id,
-                    MLPromotionORM.enrolled_at.is_(None),
-                )
-            )
+            .execution_options(synchronize_session=False)
+        )
         return len(seen)

@@ -36,6 +36,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.infrastructure.orm.models import MLCostsSnapshotORM
 from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
     MLCostsSnapshotRepository,
@@ -352,18 +353,9 @@ def calc_cap_for_snapshot(
 async def _fetch_active_baseline_for_mlb(
     service: MLPromotionService, mlb_id: str
 ) -> dict[str, Any] | None:
-    """Wrap ML promo fetch + STARTED-baseline synthesis in one call.
-
-    Returns ``None`` on network failure or when no STARTED promo exists.
-    Errors are swallowed (logged at debug) so a single flaky MLB doesn't
-    abort the whole recompute.
-    """
-    try:
-        promos = await service.fetch_eligible_promos(mlb_id)
-    except Exception as exc:  # pragma: no cover — network noise
-        logger.debug("recompute_promo_fetch_failed", mlb_id=mlb_id, error=str(exc))
-        return None
-    return _baseline_from_active_promos(promos)
+    """STARTED baseline of the listing, or ``None`` when ML reports no STARTED promo.
+    Raises ``MLPromotionsReadError`` when ML does not answer."""
+    return _baseline_from_active_promos(await service.fetch_eligible_promos(mlb_id))
 
 
 def _snapshot_has_cost(s: MLCostsSnapshotORM) -> bool:
@@ -501,6 +493,7 @@ async def recompute_all_caps(
         "mlbs_fallback_sheet": 0,
         "mlbs_zero_cap": 0,
         "mlbs_fetched_promos": 0,
+        "mlbs_promo_unread": 0,
         "mlbs_inherited_cost": len(inherited_from),
     }
     examples: list[dict[str, Any]] = []
@@ -520,7 +513,13 @@ async def recompute_all_caps(
             # has_active_promo é false, então não precisa ser limpo.
             active_promo_price: Decimal | None = None
             if service is not None and not snap.fetch_error:
-                baseline = await _fetch_active_baseline_for_mlb(service, snap.mlb_id)
+                try:
+                    baseline = await _fetch_active_baseline_for_mlb(service, snap.mlb_id)
+                except MLPromotionsReadError:
+                    # Sem saber a promo ativa, o limite de ontem é melhor que um
+                    # calculado como se não houvesse promoção.
+                    stats["mlbs_promo_unread"] += 1
+                    continue
                 has_active_promo = baseline is not None
                 if baseline is not None:
                     active_promo_price = baseline["min_price"]

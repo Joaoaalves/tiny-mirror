@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.services.ml_resubscribe_service import (
     ResubscribeService,
     find_offer_by_status,
@@ -162,6 +163,23 @@ async def test_candidate_absent_waits() -> None:
     out = await service._process_one(_fake_session(), repo, job, datetime.now(UTC))
     assert out == "waiting"
     assert repo.calls == ["bump"]
+    svc.modify_promotion.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unread_promotions_wait_without_writing() -> None:
+    svc = _svc([])
+    svc.fetch_eligible_promos.side_effect = MLPromotionsReadError(
+        "MLB1", status_code=409, reason="capacity"
+    )
+    repo = _FakeRepo()
+    job = _job()
+    out = await ResubscribeService(promotion_service=svc)._process_one(
+        _fake_session(), repo, job, datetime.now(UTC)
+    )
+    assert out == "waiting"
+    assert repo.calls == ["bump"]
+    assert "não respondeu" in job.last_error
     svc.modify_promotion.assert_not_called()
 
 

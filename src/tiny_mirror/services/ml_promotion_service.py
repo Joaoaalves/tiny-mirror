@@ -30,6 +30,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tiny_mirror.config import settings as _settings
+from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.infrastructure.repositories.ml_listing_repository import (
     MLListingRepository,
 )
@@ -49,6 +50,15 @@ ML_API_BASE = "https://api.mercadolibre.com"
 # gateway transitório), com backoff respeitando Retry-After. Protege a criação
 # em massa de promoções, que dispara muitas escritas em sequência.
 _ML_WRITE_MAX_RATE_RETRIES = 3
+
+# 409 on this read is ML's "internal capacity constraints, try again shortly".
+_ML_READ_TRANSIENT_STATUSES = frozenset({408, 409, 425, 429})
+_ML_READ_RETRY_DELAYS = (0.7, 2.0)
+
+
+def _is_listing_without_promotions(status_code: int, body: str) -> bool:
+    """Closed, inactive or unknown listings: a definitive answer, not a failure."""
+    return status_code == 404 or (status_code == 400 and "Item status is not allowed" in body)
 
 
 def _retry_after_seconds(resp: httpx.Response) -> float | None:
@@ -859,7 +869,10 @@ class MLPromotionService:
 
         Devolve ``{status_code, response, sent_body}`` (nunca levanta em erro
         operacional) pro caller persistir o resultado."""
-        promos = await self.fetch_eligible_promos(mlb_id)
+        try:
+            promos = await self.fetch_eligible_promos(mlb_id)
+        except MLPromotionsReadError as exc:
+            return {"status_code": None, "response": exc.message, "sent_body": None}
         # Só inscreve um CANDIDATO de verdade. Os fallbacks antigos (qualquer
         # status) pegavam um offer já 'started' — e inscrever o que já está
         # inscrito faz o ML responder "Candidate not valid". Isso acontecia quando
@@ -911,7 +924,10 @@ class MLPromotionService:
         DELETE do ML para esses tipos exige ``promotion_id`` + ``offer_id`` além
         do ``promotion_type``; resolvemos ambos ao vivo da oferta ``started`` do
         item antes de chamar o DELETE."""
-        promos = await self.fetch_eligible_promos(mlb_id)
+        try:
+            promos = await self.fetch_eligible_promos(mlb_id)
+        except MLPromotionsReadError as exc:
+            return {"status_code": None, "response": exc.message}
         offer = (
             self._find_offer(promos, promotion_type, status="started", promotion_id=promotion_id)
             or self._find_offer(promos, promotion_type, promotion_id=promotion_id)
@@ -1044,31 +1060,56 @@ class MLPromotionService:
 
     # -- ML promotions ----------------------------------------------------
     async def fetch_eligible_promos(self, mlb_id: str) -> list[dict[str, Any]]:
-        token = await self._token_service.get_valid_access_token()
-        resp = await self._http.get(
-            f"{ML_API_BASE}/seller-promotions/items/{mlb_id}",
-            params={"app_version": "v2"},
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=15.0,
+        """Promotions ML reports for the listing. An empty list means ML answered that
+        there are none; when ML does not answer, raises ``MLPromotionsReadError``."""
+        status_code: int | None = None
+        reason = ""
+        attempts = 0
+        for delay in (*_ML_READ_RETRY_DELAYS, None):
+            attempts += 1
+            retry_after: float | None = None
+            try:
+                resp = await self._get_item_promotions(mlb_id)
+            except httpx.HTTPError as exc:
+                status_code, reason = None, f"{type(exc).__name__}: {exc}"
+            else:
+                status_code, reason = resp.status_code, resp.text[:300]
+                if status_code < 400:
+                    body = resp.json()
+                    if isinstance(body, list):
+                        return body
+                    break
+                if _is_listing_without_promotions(status_code, reason):
+                    return []
+                if status_code not in _ML_READ_TRANSIENT_STATUSES and status_code < 500:
+                    break
+                retry_after = _retry_after_seconds(resp)
+            if delay is None:
+                break
+            await asyncio.sleep(max(delay, retry_after or 0.0))
+        logger.warning(
+            "ml_promo_fetch_failed",
+            mlb_id=mlb_id,
+            status=status_code,
+            attempts=attempts,
+            body=reason,
         )
-        if resp.status_code == 401:
-            token = await self._token_service.handle_unauthorized()
+        raise MLPromotionsReadError(mlb_id, status_code=status_code, reason=reason)
+
+    async def _get_item_promotions(self, mlb_id: str) -> httpx.Response:
+        url = f"{ML_API_BASE}/seller-promotions/items/{mlb_id}"
+        token = await self._token_service.get_valid_access_token()
+        for is_retry in (False, True):
             resp = await self._http.get(
-                f"{ML_API_BASE}/seller-promotions/items/{mlb_id}",
+                url,
                 params={"app_version": "v2"},
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=15.0,
             )
-        if resp.status_code >= 400:
-            logger.warning(
-                "ml_promo_fetch_failed",
-                mlb_id=mlb_id,
-                status=resp.status_code,
-                body=resp.text[:300],
-            )
-            return []
-        body = resp.json()
-        return body if isinstance(body, list) else []
+            if resp.status_code != 401 or is_retry:
+                break
+            token = await self._token_service.handle_unauthorized()
+        return resp
 
     async def fetch_item_price(self, mlb_id: str) -> dict[str, Any]:
         """Preço ATUAL do anúncio no ML (reflete a promo ativa) — ground truth pra

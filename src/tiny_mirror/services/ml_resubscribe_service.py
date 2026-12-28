@@ -24,6 +24,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.infrastructure.orm.models import MLPromoResubscribeJobORM
 from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
     MLPromoActionRepository,
@@ -163,7 +164,13 @@ class ResubscribeService:
             log.warning("promo.resubscribe_deadline")
             return "deadline"
 
-        promos = await self._svc.fetch_eligible_promos(job.mlb_id)
+        try:
+            promos = await self._svc.fetch_eligible_promos(job.mlb_id)
+        except MLPromotionsReadError as exc:
+            log.info("promo.resubscribe_read_failed", ml_status_code=exc.status_code)
+            return await self._retry_later(
+                session, repo, job, ref, error=exc.message, status_code=exc.status_code
+            )
 
         # Already re-enrolled (a prior tick won, or the operator redid it).
         strict = bool(getattr(job, "strict_promo_id", False))
@@ -187,14 +194,9 @@ class ResubscribeService:
             promos, job.promo_type, status="candidate", promo_id=job.promo_id, strict=strict
         )
         if candidate is None:
-            await repo.bump_attempt(
-                job,
-                next_attempt_at=ref + timedelta(seconds=self._poll_interval),
-                error="aguardando o ML re-sugerir a oferta",
+            outcome = await self._retry_later(
+                session, repo, job, ref, error="aguardando o ML re-sugerir a oferta"
             )
-            outcome = "failed" if job.status == "failed" else "waiting"
-            if outcome == "failed":
-                await self._alert_giveup(session, job, "max_attempts")
             log.info("promo.resubscribe_waiting", outcome=outcome)
             return outcome
 
@@ -213,15 +215,14 @@ class ResubscribeService:
             )
         sc = enter.get("status_code")
         if sc is not None and sc >= 400:
-            await repo.bump_attempt(
+            outcome = await self._retry_later(
+                session,
+                repo,
                 job,
-                next_attempt_at=ref + timedelta(seconds=self._poll_interval),
+                ref,
                 error=f"reentrada falhou: {str(enter.get('response'))[:400]}",
                 status_code=sc,
             )
-            outcome = "failed" if job.status == "failed" else "waiting"
-            if outcome == "failed":
-                await self._alert_giveup(session, job, "max_attempts")
             log.warning("promo.resubscribe_reenter_failed", ml_status_code=sc, outcome=outcome)
             return outcome
 
@@ -247,6 +248,27 @@ class ResubscribeService:
         )
         log.info("promo.resubscribe_done", ml_status_code=sc)
         return "resubscribed"
+
+    async def _retry_later(
+        self,
+        session: AsyncSession,
+        repo: MLPromoResubscribeRepository,
+        job: MLPromoResubscribeJobORM,
+        ref: datetime,
+        *,
+        error: str,
+        status_code: int | None = None,
+    ) -> str:
+        await repo.bump_attempt(
+            job,
+            next_attempt_at=ref + timedelta(seconds=self._poll_interval),
+            error=error,
+            status_code=status_code,
+        )
+        if job.status != "failed":
+            return "waiting"
+        await self._alert_giveup(session, job, "max_attempts")
+        return "failed"
 
     async def _alert_giveup(
         self, session: AsyncSession, job: MLPromoResubscribeJobORM, why: str
