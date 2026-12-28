@@ -4,7 +4,7 @@ Three independent parts land in ``ml_item_health`` (latest state per MLB),
 each with its own ``*_fetched_at`` so a failed call keeps the previous value
 of that part instead of blanking the row:
 
-- item: ``/items?ids=...&attributes=id,status,sub_status,tags`` (20 per call)
+- item: ``/items/bulk?ids=...`` with the ``body.*`` fields below (20 per call)
   for every non-closed listing — moderation shows up as status
   ``under_review`` + sub_status (``forbidden``, ``waiting_for_patch``...)
 - quality: ``/item/{id}/performance`` — score, level and the per-dimension
@@ -34,7 +34,8 @@ from tiny_mirror.infrastructure.orm.models import MLItemHealthORM, MLListingORM
 logger = structlog.get_logger(__name__)
 
 _API = "https://api.mercadolibre.com"
-_MULTIGET = 20
+_BULK_SIZE = 20
+_BULK_FIELDS = "status_code,body.id,body.status,body.sub_status,body.tags"
 _CONCURRENCY = 8
 _DETAIL_STATUSES = {"active", "under_review"}
 
@@ -89,8 +90,8 @@ class MLItemHealthService:
 
         # Part 1 — moderation state and tags, 20 listings per call.
         item_rows: list[dict[str, Any]] = []
-        chunks = [mlbs[i : i + _MULTIGET] for i in range(0, len(mlbs), _MULTIGET)]
-        for resp in await asyncio.gather(*(limited(self._multiget(c)) for c in chunks)):
+        chunks = [mlbs[i : i + _BULK_SIZE] for i in range(0, len(mlbs), _BULK_SIZE)]
+        for resp in await asyncio.gather(*(limited(self._bulk_items(c)) for c in chunks)):
             item_rows.extend(resp)
         # Moderation can change a listing's status since the last listings sync.
         live_status = {r["mlb_id"]: r["item_status"] for r in item_rows}
@@ -127,13 +128,11 @@ class MLItemHealthService:
         logger.info("ml_item_health.sync_done", **stats)
         return stats
 
-    async def _multiget(self, mlbs: list[str]) -> list[dict[str, Any]]:
-        r = await self._get(
-            "/items", {"ids": ",".join(mlbs), "attributes": "id,status,sub_status,tags"}
-        )
+    async def _bulk_items(self, mlbs: list[str]) -> list[dict[str, Any]]:
+        r = await self._get("/items/bulk", {"ids": ",".join(mlbs), "attributes": _BULK_FIELDS})
         if r is None:
             return []
-        return [row for row in (parse_multiget_entry(e) for e in r.json() or []) if row]
+        return [row for row in (parse_bulk_entry(e) for e in r.json() or []) if row]
 
     async def _quality(self, mlb: str) -> dict[str, Any] | None:
         r = await self._get(f"/item/{mlb}/performance")
@@ -149,8 +148,8 @@ class MLItemHealthService:
 # ---------------------------------------------------------------------------
 # Parsing (pure)
 # ---------------------------------------------------------------------------
-def parse_multiget_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
-    if entry.get("code") != 200:
+def parse_bulk_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
+    if entry.get("status_code") != 200:
         return None
     body = entry.get("body") or {}
     mlb = body.get("id")

@@ -104,6 +104,42 @@ async def test_list_items_by_sku_missing_results_key_returns_empty_list(
 
 
 # ---------------------------------------------------------------------------
+# batch_get_items
+# ---------------------------------------------------------------------------
+async def test_batch_get_items_reads_bodies_and_drops_unknown_items(
+    client: MercadoLivreAPIClient,
+    mock_http_client: AsyncMock,
+    make_response,
+) -> None:
+    mock_http_client.request = AsyncMock(
+        return_value=make_response(
+            200,
+            json_body=[
+                {"id": "MLB1", "status_code": 200, "body": {"id": "MLB1", "status": "active"}},
+                {"id": "MLB2", "status_code": 404},
+            ],
+        )
+    )
+
+    result = await client.batch_get_items(["MLB1", "MLB2"])
+
+    assert result == [{"id": "MLB1", "status": "active"}]
+    call = mock_http_client.request.call_args
+    assert call.args[1].endswith("/items/bulk")
+    assert call.kwargs["params"]["ids"] == "MLB1,MLB2"
+
+
+async def test_batch_get_items_without_ids_makes_no_request(
+    client: MercadoLivreAPIClient,
+    mock_http_client: AsyncMock,
+) -> None:
+    mock_http_client.request = AsyncMock()
+
+    assert await client.batch_get_items([]) == []
+    mock_http_client.request.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
 # get_item
 # ---------------------------------------------------------------------------
 async def test_get_item_returns_item_detail(
