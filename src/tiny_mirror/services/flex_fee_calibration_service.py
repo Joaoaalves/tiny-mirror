@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import statistics as st
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 from typing import Any, ClassVar
 
 import httpx
@@ -55,25 +56,6 @@ _ROW_COLUMNS = (
     "n_freight_lt79",
     "n_freight_ge79",
 )
-
-_FULL_DISCOUNT_MIN = 200.0  # desconto Full (1pp) só vale a partir deste preço
-
-
-def _apply_full_discount(bands: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aplica o desconto Full de 1pp à parte >= R$200 de cada banda de comissão,
-    partindo a banda que cruza o corte. Nunca deixa a % negativa."""
-    out: list[dict[str, Any]] = []
-    for b in bands:
-        lo, hi, pct = float(b["min"]), b["max"], float(b["pct"])
-        disc = max(round(pct - 1.0, 2), 0.0)
-        if hi is not None and float(hi) < _FULL_DISCOUNT_MIN:
-            out.append({**b, "pct": pct})
-        elif lo >= _FULL_DISCOUNT_MIN:
-            out.append({**b, "pct": disc})
-        else:
-            out.append({"min": lo, "max": round(_FULL_DISCOUNT_MIN - 0.01, 2), "pct": pct})
-            out.append({"min": _FULL_DISCOUNT_MIN, "max": hi, "pct": disc})
-    return out
 
 
 def keep_previous_bands(
@@ -260,7 +242,11 @@ class FlexFeeCalibrationService:
         """Tabela de frete do vendedor por faixa de preço para um pacote ``dims``,
         via a calculadora do ML (``/users/{uid}/shipping_options/free`` com
         ``item_price``) — o MESMO frete que o Mercado Turbo exibe (validado 7/7
-        exato). Uma sonda por faixa; ``None`` se nenhuma responder."""
+        exato). Uma sonda por faixa; ``None`` se nenhuma responder.
+
+        The band follows the price actually SOLD. The seller panel quotes a promo
+        under R$79 with the freight of the full price; real shipments charge the
+        lower one (67 of 69 sales, 2026-12), so do not align this to the panel."""
         bands: list[dict[str, Any]] = []
         for lo, hi, probe in self._FREIGHT_BRACKETS:
             d = await self._get(
@@ -288,43 +274,57 @@ class FlexFeeCalibrationService:
                 merged.append(b)
         return merged
 
+    async def _nominal_pct(self, price: float, cat: str, lt: str) -> float | None:
+        d = await self._get(
+            f"{_API}/sites/MLB/listing_prices",
+            {"price": price, "category_id": cat, "listing_type_id": lt},
+        )
+        if not isinstance(d, dict):
+            return None
+        pct = (d.get("sale_fee_details") or {}).get("percentage_fee")
+        if pct is None:
+            sale_fee = d.get("sale_fee_amount")
+            pct = float(sale_fee) / price * 100 if sale_fee and price else None
+        return round(float(pct), 2) if pct is not None else None
+
+    async def _band_edge(self, low: float, high: float, low_pct: float, cat: str, lt: str) -> float:
+        """First price, to the cent, that no longer pays ``low_pct``. Prices such as
+        149.90 sit right under the edge, so an approximate one misprices them."""
+        lo, hi = round(low * 100), round(high * 100)
+        probe = hi - 1
+        while hi - lo > 1:
+            pct = await self._nominal_pct(probe / 100, cat, lt)
+            if pct is None:
+                break
+            if pct == low_pct:
+                lo = probe
+            else:
+                hi = probe
+            probe = (lo + hi) // 2
+        return hi / 100
+
     async def _commission_schedule(self, cat: str, lt: str) -> list[dict[str, Any]] | None:
         """Nominal ML fee schedule for a (category, listing_type), probed from
         ``/sites/MLB/listing_prices`` across a price grid and compressed into
-        ``[{min, max, pct}]`` bands (inclusive ends, last ``max=None``). This is
-        the fee Mercado Turbo charges (``sale_fee = pct x price``, fixed_fee 0 for
-        our categories). Returns ``None`` on total API failure."""
+        ``[{min, max, pct}]`` bands (inclusive ends, last ``max=None``). Full listings
+        pay the same schedule: the 1pp discount they had from R$200 on ended by
+        2026-09 (real sales). Returns ``None`` on total API failure."""
         pts: list[tuple[float, float]] = []
-        for price in self._FEE_GRID:
-            d = await self._get(
-                f"{_API}/sites/MLB/listing_prices",
-                {"price": price, "category_id": cat, "listing_type_id": lt},
-            )
-            if not isinstance(d, dict):
-                continue
-            det = d.get("sale_fee_details") or {}
-            pct = det.get("percentage_fee")
-            if pct is None:
-                sf = d.get("sale_fee_amount")
-                pct = round(float(sf) / price * 100, 2) if sf and price else None
-            if pct is not None:
-                pts.append((float(price), round(float(pct), 2)))
+        for sample in self._FEE_GRID:
+            sampled_pct = await self._nominal_pct(sample, cat, lt)
+            if sampled_pct is not None:
+                pts.append((float(sample), sampled_pct))
         if not pts:
             return None
-        # comprime pontos consecutivos de mesma % numa banda; a quebra fica no
-        # ponto médio entre a última amostra de uma % e a primeira da próxima.
         bands: list[dict[str, Any]] = []
-        seg_lo: float = 0.0
-        cur_pct = pts[0][1]
-        prev_price = pts[0][0]
-        for pr, pc in pts[1:]:
-            if pc != cur_pct:
-                boundary = round((prev_price + pr) / 2, 2)
-                bands.append({"min": seg_lo, "max": boundary, "pct": cur_pct})
-                seg_lo = boundary
-                cur_pct = pc
-            prev_price = pr
-        bands.append({"min": seg_lo, "max": None, "pct": cur_pct})
+        start = 0.0
+        for (price, pct), (next_price, next_pct) in pairwise(pts):
+            if next_pct == pct:
+                continue
+            edge = await self._band_edge(price, next_price, pct, cat, lt)
+            bands.append({"min": start, "max": round(edge - 0.01, 2), "pct": pct})
+            start = edge
+        bands.append({"min": start, "max": None, "pct": pts[-1][1]})
         return bands
 
     async def _orders_for_day(self, day: date) -> list[dict[str, Any]]:
@@ -511,15 +511,6 @@ class FlexFeeCalibrationService:
             mm = meta.get(mlb) or {}
             fr_bands = fsched_by_key.get((mm["dims"], mm.get("lt"))) if mm.get("dims") else None
             comm_bands = sched_by_pair.get(cat_lt[mlb]) if mlb in cat_lt else None
-            # Desconto Full: o ML cobra 1pp a MENOS de comissão em anúncios
-            # fulfillment, mas SÓ a partir de R$200. Mapeado no dataset do MT
-            # (251 pontos FULL): <200 = nominal cravado (213/213 fora 3 pontos de
-            # fronteira de banda); >=200 = nominal-1pp (27/27), inclusive o MESMO
-            # MLB dos dois lados do corte (ex.: 195,36 nominal / 201,00 com
-            # desconto). O listing_prices NÃO expõe isso (nenhum parâmetro muda
-            # a resposta), então partimos as bandas em 200 aqui.
-            if comm_bands:
-                comm_bands = _apply_full_discount(comm_bands)
             if not fr_bands and not comm_bands:
                 continue  # sem banda nenhuma → fulfillment fica 100% na planilha
             n_full_banded += 1

@@ -316,6 +316,10 @@ async def test_commission_schedule_compresses_midband_discount() -> None:
             return b["pct"]
         return None
 
+    assert bands[0]["max"] == 129.99
+    assert bands[1] == {"min": 130.0, "max": 575.0, "pct": 13.5}
+    assert pct_at(129.9, bands) == 16.5
+    assert pct_at(130, bands) == 13.5
     assert pct_at(60, bands) == 16.5
     assert pct_at(411.58, bands) == 13.5
     assert pct_at(1007, bands) == 16.5
@@ -431,22 +435,22 @@ async def test_freight_schedule_none_on_total_failure() -> None:
     assert await service._freight_schedule("10x10x10,500", None) is None
 
 
-def test_full_commission_discount_applies_only_from_200() -> None:
-    """ML's 1pp Full commission discount starts at R$200 (verified in the MT
-    dataset: same MLB at 195,36 pays nominal, at 201,00 pays nominal-1pp).
-    Bands crossing the cutoff are split; below 200 stays nominal."""
-    from tiny_mirror.services.flex_fee_calibration_service import _apply_full_discount
+@pytest.mark.asyncio
+async def test_commission_edge_keeps_last_known_side_when_a_probe_fails() -> None:
+    from unittest.mock import AsyncMock, MagicMock
 
-    bands = [
-        {"min": 0, "max": 149.99, "pct": 16.5},
-        {"min": 150, "max": None, "pct": 13.5},
-    ]
-    assert _apply_full_discount(bands) == [
-        {"min": 0, "max": 149.99, "pct": 16.5},  # < 200: nominal
-        {"min": 150.0, "max": 199.99, "pct": 13.5},  # banda partida no corte
-        {"min": 200.0, "max": None, "pct": 12.5},  # >= 200: -1pp
-    ]
-    # banda inteira acima do corte → -1pp direto; nunca negativa
-    assert _apply_full_discount([{"min": 250, "max": None, "pct": 0.5}]) == [
-        {"min": 250.0, "max": None, "pct": 0.0}
+    from tiny_mirror.services.flex_fee_calibration_service import FlexFeeCalibrationService
+
+    service = FlexFeeCalibrationService(MagicMock(), AsyncMock(), "12345")
+
+    async def fake_get(url: str, params=None):
+        price = float(params["price"])
+        if price != int(price):
+            return None
+        return {"sale_fee_details": {"percentage_fee": 17 if price < 150 else 14}}
+
+    service._get = fake_get  # type: ignore[method-assign]
+    assert await service._commission_schedule("C", "gold_pro") == [
+        {"min": 0.0, "max": 149.99, "pct": 17.0},
+        {"min": 150.0, "max": None, "pct": 14.0},
     ]
