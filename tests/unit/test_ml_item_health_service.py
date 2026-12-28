@@ -1,8 +1,8 @@
 """Unit tests for :mod:`tiny_mirror.services.ml_item_health_service`.
 
 ML HTTP mocked (httpx.MockTransport), DB patched. Payload shapes mirror live
-responses read on 2026-09-30 (multiget, /item/{id}/performance,
-purchase_experience after its 302 redirect).
+responses read on 2026-09-30 (/item/{id}/performance, purchase_experience
+after its 302 redirect) and 2026-12-28 (/items/bulk).
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ import pytest
 from tiny_mirror.services import ml_item_health_service as mod
 from tiny_mirror.services.ml_item_health_service import (
     MLItemHealthService,
+    parse_bulk_entry,
     parse_experience,
-    parse_multiget_entry,
     parse_performance,
 )
 
@@ -70,10 +70,10 @@ EXPERIENCE = {
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
-def test_parse_multiget_entry_keeps_moderation_state() -> None:
-    row = parse_multiget_entry(
+def test_parse_bulk_entry_keeps_moderation_state() -> None:
+    row = parse_bulk_entry(
         {
-            "code": 200,
+            "status_code": 200,
             "body": {
                 "id": "MLB5459079850",
                 "status": "under_review",
@@ -89,8 +89,8 @@ def test_parse_multiget_entry_keeps_moderation_state() -> None:
     assert row["item_tags"] == ["immediate_payment"]
 
 
-def test_parse_multiget_entry_skips_errors() -> None:
-    assert parse_multiget_entry({"code": 404, "body": {"id": "MLB1"}}) is None
+def test_parse_bulk_entry_skips_errors() -> None:
+    assert parse_bulk_entry({"id": "MLB1", "status_code": 404}) is None
 
 
 def test_parse_performance_lists_only_pending_variables() -> None:
@@ -161,14 +161,14 @@ def _handler(calls: list[str]) -> Any:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         calls.append(path)
-        if path == "/items":
+        if path == "/items/bulk":
             ids = request.url.params["ids"].split(",")
             status = {"MLB1": "active", "MLB2": "paused", "MLB3": "under_review"}
             return httpx.Response(
                 200,
                 json=[
                     {
-                        "code": 200,
+                        "status_code": 200,
                         "body": {"id": i, "status": status[i], "sub_status": [], "tags": []},
                     }
                     for i in ids
@@ -229,13 +229,14 @@ async def test_failed_part_does_not_touch_other_columns() -> None:
     assert any("quality_score" in u for u in updates)
 
 
-async def test_multiget_batches_twenty_ids_per_call() -> None:
+async def test_bulk_batches_twenty_ids_per_call() -> None:
     seen: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/items":
+        if request.url.path == "/items/bulk":
             ids = request.url.params["ids"].split(",")
             seen.append(len(ids))
+            assert "body.sub_status" in request.url.params["attributes"]
             return httpx.Response(200, json=[])
         return httpx.Response(404)
 

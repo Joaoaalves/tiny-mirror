@@ -109,9 +109,10 @@ class MercadoLivreAPIClient:
     async def batch_get_items(self, mlb_ids: list[str]) -> list[dict[str, Any]]:
         """Fetch full item details for up to 20 MLB IDs in one request.
 
-        ``GET /items?ids=MLB1,MLB2,...`` returns a JSON array where each
-        element is ``{"code": 200, "body": {...}}``. Only items with a
-        successful code and a non-null ``id`` in the body are returned.
+        ``GET /items/bulk?ids=MLB1,MLB2,...`` returns a JSON array where each
+        element is ``{"id": ..., "status_code": 200, "body": {...}}``; an
+        unknown item has no ``body``. Only successful entries are returned.
+        It replaces ``/items?ids=``, which ML retired (410) on 2026-12-22.
         """
         if not mlb_ids:
             return []
@@ -120,16 +121,16 @@ class MercadoLivreAPIClient:
         # pipeline via _request which returns response.json() as-is.
         raw: Any = await self._request(
             "GET",
-            "/items",
+            "/items/bulk",
             params={"ids": ",".join(mlb_ids[:20])},
         )
         if not isinstance(raw, list):
             return []
         items: list[dict[str, Any]] = []
         for entry in raw:
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or entry.get("status_code") != 200:
                 continue
-            body: dict[str, Any] = entry.get("body") or entry
+            body: dict[str, Any] = entry.get("body") or {}
             if body.get("id"):
                 items.append(body)
         return items

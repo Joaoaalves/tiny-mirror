@@ -1,6 +1,6 @@
 """End-to-end coverage for ml_item_health.
 
-Live ML reads for a few real listings (multiget, performance, purchase
+Live ML reads for a few real listings (items bulk, performance, purchase
 experience with its 302 redirect) upserted into live Postgres; skipped when
 ML_CLIENT_ID is not configured. Upserts are idempotent.
 """

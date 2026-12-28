@@ -48,10 +48,8 @@ class MLListingSyncService:
             try:
                 items = await self._ml.batch_get_items(batch)
             except Exception as exc:
-                # 2026-11-30: o multiget /items?ids= passou a responder 403
-                # "ResourceDeprecated" em parte dos lotes (104/704 anúncios caíram
-                # do espelho, que é substituído inteiro a cada sync). /items/{id}
-                # segue respondendo — busca o lote item a item.
+                # O espelho é substituído inteiro a cada sync: um lote perdido
+                # apagaria até 20 anúncios. Busca o lote item a item.
                 logger.warning(
                     "ML batch item fetch failed, fetching items one by one",
                     offset=i,
@@ -84,7 +82,7 @@ class MLListingSyncService:
 
                 # secure_thumbnail é a URL https; thumbnail é http. Preferimos
                 # a https pra não dar mixed-content no dashboard. Quando o ML
-                # só devolve a http (acontece no multiget /items), forçamos o
+                # só devolve a http (acontece no lote /items/bulk), forçamos o
                 # scheme — o host mlstatic.com serve o mesmo path em https.
                 thumbnail = item.get("secure_thumbnail") or item.get("thumbnail") or None
                 if thumbnail and thumbnail.startswith("http://"):
