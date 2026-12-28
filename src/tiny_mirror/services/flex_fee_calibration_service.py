@@ -38,6 +38,24 @@ from tiny_mirror.infrastructure.orm.models import (
 
 logger = structlog.get_logger(__name__)
 
+_BULK_SIZE = 20
+_BULK_FIELDS = "status_code,body.id,body.category_id,body.listing_type_id,body.attributes"
+_FEE_FIELDS = ("commission_bands", "freight_bands")
+_ROW_COLUMNS = (
+    "mlb_id",
+    "sku",
+    "n_sales",
+    "real_comm_pct",
+    "commission_bands",
+    "freight_bands",
+    "freight_per_unit_lt79",
+    "freight_per_unit_ge79",
+    "payback_per_unit_lt79",
+    "payback_per_unit_ge79",
+    "n_freight_lt79",
+    "n_freight_ge79",
+)
+
 _FULL_DISCOUNT_MIN = 200.0  # desconto Full (1pp) só vale a partir deste preço
 
 
@@ -56,6 +74,29 @@ def _apply_full_discount(bands: list[dict[str, Any]]) -> list[dict[str, Any]]:
             out.append({"min": lo, "max": round(_FULL_DISCOUNT_MIN - 0.01, 2), "pct": pct})
             out.append({"min": _FULL_DISCOUNT_MIN, "max": hi, "pct": disc})
     return out
+
+
+def keep_previous_bands(
+    values: list[dict[str, Any]], previous: dict[str, dict[str, Any]], active_full: set[str]
+) -> int:
+    """Fill bands this run could not read with the ones already stored, so an ML
+    failure never erases a working schedule. Mutates ``values``; returns how many
+    listings kept at least one old schedule."""
+    kept = 0
+    seen: set[str] = set()
+    for row in values:
+        seen.add(row["mlb_id"])
+        old = previous.get(row["mlb_id"]) or {}
+        missing = [f for f in _FEE_FIELDS if not row[f] and old.get(f)]
+        for field in missing:
+            row[field] = old[field]
+        kept += bool(missing)
+    for mlb in sorted(active_full - seen):
+        old = previous.get(mlb) or {}
+        if any(old.get(f) for f in _FEE_FIELDS):
+            values.append(old)
+            kept += 1
+    return kept
 
 
 _API = "https://api.mercadolibre.com"
@@ -82,6 +123,7 @@ class FlexFeeCalibrationService:
             headers = {"Authorization": f"Bearer {access}"}
             r = await self._http.get(url, headers=headers, params=params, timeout=30.0)
         if r.status_code >= 400:
+            logger.warning("flex_calib_get_failed", url=url, status=r.status_code)
             return None
         return r.json()
 
@@ -169,27 +211,36 @@ class FlexFeeCalibrationService:
                 return f"{h:g}x{w:g}x{ln:g},{g:g}"
         return None
 
+    @classmethod
+    def _meta_from_body(cls, body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "cat": body.get("category_id"),
+            "lt": body.get("listing_type_id"),
+            "dims": cls._parse_dims(body.get("attributes") or []),
+        }
+
     async def _item_meta(self, mlbs: list[str]) -> dict[str, dict[str, Any]]:
-        """``{mlb: {cat, lt, dims}}`` via o multiget de items (1 chamada por 20)."""
+        """``{mlb: {cat, lt, dims}}`` from ``/items/bulk`` (20 per call), reading one
+        by one whatever the bulk call did not return in full."""
         out: dict[str, dict[str, Any]] = {}
-        for i in range(0, len(mlbs), 20):
+        for i in range(0, len(mlbs), _BULK_SIZE):
+            chunk = mlbs[i : i + _BULK_SIZE]
             data = await self._get(
-                f"{_API}/items",
-                {
-                    "ids": ",".join(mlbs[i : i + 20]),
-                    "attributes": "id,category_id,listing_type_id,attributes",
-                },
+                f"{_API}/items/bulk", {"ids": ",".join(chunk), "attributes": _BULK_FIELDS}
             )
-            for e in data or []:
-                b = e.get("body") or {}
-                mid = b.get("id")
-                if not mid:
+            for entry in data if isinstance(data, list) else []:
+                body = entry.get("body") or {}
+                if entry.get("status_code") == 200 and body.get("id") and "attributes" in body:
+                    out[body["id"]] = self._meta_from_body(body)
+            for mlb in chunk:
+                if mlb in out:
                     continue
-                out[mid] = {
-                    "cat": b.get("category_id"),
-                    "lt": b.get("listing_type_id"),
-                    "dims": self._parse_dims(b.get("attributes") or []),
-                }
+                body = await self._get(
+                    f"{_API}/items/{mlb}",
+                    {"attributes": "id,category_id,listing_type_id,attributes"},
+                )
+                if isinstance(body, dict) and body.get("id"):
+                    out[mlb] = self._meta_from_body(body)
         return out
 
     # Faixas de preço da tabela de frete do ML (mesmas da planilha/Mercado Turbo);
@@ -490,6 +541,12 @@ class FlexFeeCalibrationService:
             )
 
         async with AsyncSessionLocal() as session:
+            stored = (await session.execute(select(MLFlexFeeCalibrationORM))).scalars().all()
+            previous = {
+                row.mlb_id: {column: getattr(row, column) for column in _ROW_COLUMNS}
+                for row in stored
+            }
+            kept_previous = keep_previous_bands(values, previous, set(active_full))
             await session.execute(text("DELETE FROM ml_flex_fee_calibration"))
             for j in range(0, len(values), 500):
                 chunk = values[j : j + 500]
@@ -511,7 +568,15 @@ class FlexFeeCalibrationService:
             "mlbs_with_freight_bands": sum(1 for v in values if v["freight_bands"]),
             "active_full_listings": len(active_full),
             "full_freight_banded": n_full_banded,
+            "items_read": len(meta),
+            "kept_previous_bands": kept_previous,
             "rows_written": len(values),
         }
+        if len(meta) < len(active_flex) + len(active_full):
+            logger.warning(
+                "flex_fee_calibration incomplete",
+                items_expected=len(active_flex) + len(active_full),
+                items_read=len(meta),
+            )
         logger.info("flex_fee_calibration done", **stats)
         return stats
