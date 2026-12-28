@@ -9,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from tiny_mirror.exceptions import TinyMirrorException
+from tiny_mirror.exceptions import MLPromotionsReadError, TinyMirrorException
 
 logger = structlog.get_logger(__name__)
 
@@ -58,6 +58,15 @@ async def _tiny_mirror_exception_handler(request: Request, exc: Exception) -> JS
     )
 
 
+async def _ml_promotions_read_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, MLPromotionsReadError)
+    logger.warning("ml promotions unavailable", details=exc.details)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"error": "ml_unavailable", "message": exc.message},
+    )
+
+
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.critical(
         "Unhandled exception",
@@ -74,5 +83,6 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
+    app.add_exception_handler(MLPromotionsReadError, _ml_promotions_read_handler)
     app.add_exception_handler(TinyMirrorException, _tiny_mirror_exception_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)

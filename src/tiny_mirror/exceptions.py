@@ -116,3 +116,16 @@ class ConfigurationException(TinyMirrorException):
     Raising this from the lifespan startup must terminate the service with a
     non-zero exit code.
     """
+
+
+class MLPromotionsReadError(TinyMirrorException):
+    """Mercado Livre did not answer which promotions a listing has. Never the same
+    as "no promotions": callers must keep what they already know."""
+
+    def __init__(self, mlb_id: str, *, status_code: int | None, reason: str) -> None:
+        super().__init__(
+            f"O Mercado Livre não respondeu as promoções de {mlb_id}. Tente de novo em instantes.",
+            {"mlb_id": mlb_id, "status_code": status_code, "reason": reason[:300]},
+        )
+        self.mlb_id = mlb_id
+        self.status_code = status_code
