@@ -9,6 +9,7 @@ path, advertiser discovery caching, the provenance wrapper
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -209,3 +210,36 @@ def test_validate_window_rules() -> None:
 
     with pytest.raises(ValueError, match="older than"):
         validate_window(today - timedelta(days=91), today - timedelta(days=89))
+
+
+def _ads_page(total: int, *ads: tuple[str, float]) -> MagicMock:
+    results = [{"item_id": mlb_id, "metrics": {"cost": cost}} for mlb_id, cost in ads]
+    return _response(200, {"paging": {"total": total}, "results": results})
+
+
+@pytest.mark.asyncio
+async def test_listing_costs_reads_every_page_and_adds_up_repeated_listings(
+    service: MLAdsService, http_client: AsyncMock
+) -> None:
+    http_client.get = AsyncMock(
+        side_effect=[
+            _response(200, ADVERTISERS_BODY),
+            _ads_page(4, ("MLB1", 10.5), ("MLB2", 0)),
+            _ads_page(4, ("MLB1", 2), ("MLB3", 1.25)),
+        ]
+    )
+    costs = await service.listing_costs(date(2026, 11, 29), date(2026, 12, 28))
+
+    assert costs == {"MLB1": Decimal("12.5"), "MLB3": Decimal("1.25")}
+    assert [c.kwargs["params"]["offset"] for c in http_client.get.await_args_list[1:]] == [0, 2]
+
+
+@pytest.mark.asyncio
+async def test_listing_costs_refuses_an_incomplete_read(
+    service: MLAdsService, http_client: AsyncMock
+) -> None:
+    http_client.get = AsyncMock(
+        side_effect=[_response(200, ADVERTISERS_BODY), _ads_page(3, ("MLB1", 10)), _ads_page(3)]
+    )
+    with pytest.raises(MLAdsUpstreamError):
+        await service.listing_costs(date(2026, 11, 29), date(2026, 12, 28))

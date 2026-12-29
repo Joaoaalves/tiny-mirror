@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -30,6 +31,7 @@ from tiny_mirror.database import AsyncSessionLocal
 from tiny_mirror.infrastructure.orm.models import (
     MLCatalogStatusORM,
     MLCostsSnapshotORM,
+    MLListingAdsCostORM,
     MLListingORM,
     MLPromoActionORM,
     MLPromoMarginRulesORM,
@@ -37,6 +39,9 @@ from tiny_mirror.infrastructure.orm.models import (
     MLPromotionORM,
     MLSalesDailyORM,
 )
+from tiny_mirror.services.ads_cost_service import ads_cost_per_sale, sync_ads_costs
+from tiny_mirror.services.ml_ads_service import MLAdsUpstreamError
+from tiny_mirror.services.promo_margin_service import promo_margin
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
@@ -119,6 +124,7 @@ async def _clean(db: AsyncSession) -> None:
         MLSalesDailyORM,
         MLPromoSuggestionDismissalORM,
         MLPromoActionORM,
+        MLListingAdsCostORM,
         MLListingORM,
     ):
         await db.execute(delete(model).where(model.mlb_id.in_([CATALOG, TWIN])))  # type: ignore[attr-defined]
@@ -215,3 +221,58 @@ async def test_history_only_shows_what_reached_ml(session: AsyncSession) -> None
         "Lousa magnética",
         "Campanha",
     )
+
+
+async def test_ads_of_both_twins_are_split_over_the_sales_of_both(session: AsyncSession) -> None:
+    window = {"date_from": date.today() - timedelta(days=29), "date_to": date.today()}
+    session.add_all(
+        [
+            MLListingAdsCostORM(mlb_id=CATALOG, cost=Decimal("20"), **window),
+            MLListingAdsCostORM(mlb_id=TWIN, cost=Decimal("8"), **window),
+            MLSalesDailyORM(mlb_id=CATALOG, sku=SKU, sale_date=date.today(), qty=1),
+            # Before the window: must not dilute the spend.
+            MLSalesDailyORM(
+                mlb_id=CATALOG, sku=SKU, sale_date=date.today() - timedelta(days=40), qty=50
+            ),
+        ]
+    )
+    await session.commit()
+    assert await ads_cost_per_sale(session, [CATALOG, TWIN]) == {
+        CATALOG: Decimal("3.50"),
+        TWIN: Decimal("3.50"),
+    }
+
+    await _save(session)
+    [suggestion] = await _mine(session)
+    assert suggestion["result"]["ads"] == Decimal("3.50")
+    assert suggestion["result"]["margin"] == Decimal("14.58")
+    margin = await promo_margin(
+        session, mlb_id=CATALOG, promo_type="SMART", promo_id="P-SUG", price=Decimal("88")
+    )
+    assert margin is not None and margin.value == Decimal("14.58")
+
+
+async def test_ads_without_a_sale_charge_nobody(session: AsyncSession) -> None:
+    await session.execute(delete(MLSalesDailyORM).where(MLSalesDailyORM.mlb_id == TWIN))
+    session.add(
+        MLListingAdsCostORM(
+            mlb_id=CATALOG, cost=Decimal("20"), date_from=date.today(), date_to=date.today()
+        )
+    )
+    await session.commit()
+    assert await ads_cost_per_sale(session, [CATALOG]) == {}
+
+
+async def test_sync_replaces_the_spend_and_a_failed_read_keeps_it(session: AsyncSession) -> None:
+    ads = AsyncMock()
+    ads.listing_costs.return_value = {CATALOG: Decimal("20"), TWIN: Decimal("8")}
+    await sync_ads_costs(ads)
+    ads.listing_costs.return_value = {CATALOG: Decimal("21")}
+    await sync_ads_costs(ads)
+    ads.listing_costs.side_effect = MLAdsUpstreamError("503")
+    with pytest.raises(MLAdsUpstreamError):
+        await sync_ads_costs(ads)
+
+    [row] = await session.scalars(select(MLListingAdsCostORM))
+    assert (row.mlb_id, row.cost) == (CATALOG, Decimal("21.00"))
+    assert (row.date_to - row.date_from).days == 29

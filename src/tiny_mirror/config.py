@@ -266,6 +266,10 @@ class Settings(BaseSettings):
     sync_ml_visits_cron: str = "10 7 * * *"
     sync_ml_visits_window_days: int = 3
 
+    # Ads spend per listing over the last 30 days (ml_listing_ads_costs), part of the
+    # margin. ML refreshes the figures at 10:00 BRT.
+    sync_ml_ads_costs_cron: str = "45 13 * * *"
+
     # Daily ML account health: reputation snapshot + new infractions.
     sync_ml_account_health_cron: str = "30 7 * * *"
     # Daily listing health (moderation/tags, quality, purchase experience).

@@ -46,6 +46,7 @@ class MarginBreakdown:
     margin_value: Decimal
     margin_pct: Decimal  # margin_value / price * 100
     seller_receives: Decimal  # price + ml_banca_value (gross before deductions)
+    ads_value: Decimal = Decimal("0")  # average ads spend per unit sold
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -60,6 +61,7 @@ class MarginBreakdown:
             "margin_value": float(self.margin_value),
             "margin_pct": float(self.margin_pct),
             "seller_receives": float(self.seller_receives),
+            "ads_value": float(self.ads_value),
         }
 
 
@@ -212,6 +214,7 @@ def margin_at_price(
     list_price: Decimal | float | int | None = None,
     meli_banca_pct: Decimal | float | int = 0,
     commission_bands: list[dict[str, Any]] | None = None,
+    ads_cost: Decimal | float | int = 0,
 ) -> MarginBreakdown:
     """Compute margin breakdown at a given selling price.
 
@@ -230,6 +233,7 @@ def margin_at_price(
         commission_bands: optional price-banded nominal ML fee schedule
             (``{min, max, pct}``). When present, the commission % is looked up
             by band — reproduces Mercado Turbo's per-price tarifa exactly.
+        ads_cost: average ads spend per unit sold (BRL), see ``ads_cost_service``.
 
     Returns a ``MarginBreakdown`` with all components and the final margin
     in both BRL and % of price.
@@ -252,7 +256,10 @@ def margin_at_price(
             Decimal("0.01")
         )
 
-    margin = (p + banca_val - cost - comm_val - difal_val - freight_val).quantize(Decimal("0.01"))
+    ads_val = _dec(ads_cost).quantize(Decimal("0.01"))
+    margin = (p + banca_val - cost - comm_val - difal_val - freight_val - ads_val).quantize(
+        Decimal("0.01")
+    )
     margin_pct = (
         (margin / p * Decimal(100)).quantize(Decimal("0.01")) if p != Decimal(0) else Decimal("0")
     )
@@ -269,6 +276,7 @@ def margin_at_price(
         margin_value=margin,
         margin_pct=margin_pct,
         seller_receives=(p + banca_val).quantize(Decimal("0.01")),
+        ads_value=ads_val,
     )
 
 
@@ -324,6 +332,7 @@ def target_price_for_min_margin_pct(
     list_price: Decimal | float | int | None = None,
     meli_banca_pct: Decimal | float | int = 0,
     commission_bands: list[dict[str, Any]] | None = None,
+    ads_cost: Decimal | float | int = 0,
 ) -> Decimal:
     """Solve for the lowest price that still yields ``min_margin_pct`` margin.
 
@@ -335,12 +344,13 @@ def target_price_for_min_margin_pct(
         margin_pct/100 * P = P + banca - cost - P*(c+d)/100 - F
         P * [1 - margin_pct/100 - (c+d)/100] = cost + F - banca
         P = (cost + F - banca) / [1 - margin_pct/100 - (c+d)/100]
+    where cost includes the average ads spend per unit.
 
     If every segment's divisor is <= 0 (margin_pct too high relative to fees),
     the target is unreachable and we raise. Caller should fall back to
     list_price or a sensible cap.
     """
-    cost = _dec(base_cost)
+    cost = _dec(base_cost) + _dec(ads_cost)
     fallback_comm = _dec(commission_pct)
     margin_pct = _dec(min_margin_pct)
     difal_pct = _difal_pct() * Decimal(100)

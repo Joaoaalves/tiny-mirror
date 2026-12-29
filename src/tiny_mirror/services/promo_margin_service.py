@@ -17,6 +17,7 @@ from tiny_mirror.infrastructure.orm.models import (
     MLListingORM,
     MLPromoMarginRulesORM,
 )
+from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
 from tiny_mirror.services.pricing_service import apply_flex_calibration, margin_at_price
 
 logger = structlog.get_logger(__name__)
@@ -159,6 +160,7 @@ async def promo_margin(
         commission_pct=commission_pct,
         freight_bands=freight_bands,
         commission_bands=commission_bands,
+        ads_cost=(await ads_cost_per_sale(session, [mlb_id])).get(mlb_id, 0),
     )
     value = (breakdown.margin_value + terms.rebate).quantize(Decimal("0.01"))
     pct = (value / sale_price * 100).quantize(Decimal("0.01"))

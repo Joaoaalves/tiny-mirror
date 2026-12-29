@@ -79,6 +79,7 @@ class Fees:
     commission_pct: Any
     freight_bands: list[dict[str, Any]]
     commission_bands: list[dict[str, Any]] | None = None
+    ads_cost: Decimal = Decimal(0)
 
     def at(self, price: Decimal, rebate: Decimal = Decimal(0)) -> Priced:
         breakdown = margin_at_price(
@@ -87,6 +88,7 @@ class Fees:
             commission_pct=self.commission_pct,
             freight_bands=self.freight_bands,
             commission_bands=self.commission_bands,
+            ads_cost=self.ads_cost,
         )
         return Priced(breakdown, rebate)
 
@@ -98,6 +100,7 @@ class Fees:
                 freight_bands=self.freight_bands,
                 commission_bands=self.commission_bands,
                 min_margin_pct=margin_pct,
+                ads_cost=self.ads_cost,
             )
         except PricingDataError:
             return None
@@ -354,6 +357,7 @@ def _serialize_priced(priced: Priced) -> dict[str, Decimal]:
         "commission": b.commission_value,
         "tax": b.difal_value,
         "tax_pct": b.difal_pct,
+        "ads": b.ads_value,
         "margin": priced.value,
         "margin_pct": priced.pct,
     }
