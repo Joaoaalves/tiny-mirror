@@ -10,6 +10,8 @@ active listings are missing from it (duplicated/recreated ads). Those
 inherit the row of the SAME SKU (sheet column F) — cost belongs to the
 product, not the ad. A listing's own row always wins when present.
 
+Listings with no cost on the sheet fall back to the product's cost in Tiny.
+
 Sister to ``ml_promotion_service.refresh_costs_for_mlb`` which stays
 around for ad-hoc one-MLB refreshes.
 """
@@ -31,6 +33,7 @@ from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
     MLCostsSnapshotRepository,
 )
 from tiny_mirror.services.gas_client import GASClient, GASClientError
+from tiny_mirror.services.pricing_service import _commission_pct_for
 
 logger = structlog.get_logger(__name__)
 
@@ -64,6 +67,10 @@ _MAX_MISSING_BANDS_RATIO = 0.10
 # aplicamos os tetos a partir daqui. Abaixo disso, o payload é anômalo por
 # outro motivo (config/parcial) e o skip por linha já protege o banco.
 _MIN_SAMPLE_FOR_RATIOS = 20
+
+# The sheet adds this to the Tiny cost of every product, so a row with only this
+# amount has an empty cost cell.
+SHEET_COST_SURCHARGE = Decimal("0.50")
 
 
 class CostRefreshError(Exception):
@@ -193,12 +200,74 @@ def _decimal(v: Any) -> Decimal | None:
         return None
 
 
-def _row_kwargs(sku: str, row: dict[str, Any]) -> dict[str, Any]:
+async def _load_tiny_costs(session: AsyncSession) -> dict[str, Decimal]:
+    """Cost by SKU on the sheet's scale. Products without a cost in Tiny are left out."""
+    rows = await session.execute(
+        text(
+            "SELECT sku, NULLIF(prices->>'cost_price', '')::numeric AS cost FROM products "
+            "WHERE situation IN ('A', 'I') AND sku <> '' "
+            "AND NULLIF(prices->>'cost_price', '')::numeric > 0"
+        )
+    )
+    return {row.sku: Decimal(row.cost) + SHEET_COST_SURCHARGE for row in rows.all()}
+
+
+def _sheet_cost(row: dict[str, Any]) -> Decimal | None:
+    cost = _decimal(row.get("baseCost"))
+    return cost if cost is not None and cost > SHEET_COST_SURCHARGE else None
+
+
+async def _tiny_cost_rows(
+    session: AsyncSession, costs_by_mlb: dict[str, Decimal]
+) -> list[dict[str, Any]]:
+    """Upserts for listings that are not on the sheet: cost from Tiny, fees from the
+    listing's calibration, list price from ML."""
+    rows = await session.execute(
+        text(
+            """
+            SELECT l.mlb_id, l.sku, c.commission_bands, c.freight_bands,
+                   COALESCE(
+                       (SELECT p.original_price FROM ml_promotions p
+                         WHERE p.mlb_id = l.mlb_id AND p.original_price > 0
+                         ORDER BY p.last_seen_at DESC LIMIT 1),
+                       l.price
+                   ) AS list_price
+              FROM ml_listings l
+              JOIN ml_flex_fee_calibration c ON c.mlb_id = l.mlb_id
+             WHERE l.mlb_id = ANY(:mlb_ids) AND l.price > 0
+               AND jsonb_typeof(c.commission_bands) = 'array'
+               AND jsonb_typeof(c.freight_bands) = 'array'
+            """
+        ),
+        {"mlb_ids": list(costs_by_mlb)},
+    )
+    return [
+        {
+            "mlb_id": row.mlb_id,
+            "sku": row.sku,
+            "active_on_sheet": False,
+            "base_cost": costs_by_mlb[row.mlb_id],
+            "commission_pct": _commission_pct_for(row.list_price, row.commission_bands, Decimal(0))
+            or None,
+            "commission_label": "tiny",
+            "list_price": row.list_price,
+            "sheet_promo_price": None,
+            "sheet_discount_pct": None,
+            "sheet_margin_pct": None,
+            "sheet_margin_value": None,
+            "freight_bands": row.freight_bands,
+            "fetch_error": None,
+        }
+        for row in rows.all()
+    ]
+
+
+def _row_kwargs(sku: str, row: dict[str, Any], tiny_costs: dict[str, Decimal]) -> dict[str, Any]:
     """Campos do upsert a partir de uma linha da aba "Mercado Livre"."""
     return {
         "sku": sku,
         "active_on_sheet": bool(row.get("active")),
-        "base_cost": _decimal(row.get("baseCost")),
+        "base_cost": _sheet_cost(row) or tiny_costs.get(sku.strip()),
         "commission_pct": _decimal(row.get("commissionPct")),
         "commission_label": row.get("commissionLabel"),
         "list_price": _decimal(row.get("listPrice")),
@@ -232,6 +301,7 @@ async def refresh_all_from_bulk(
     items, normalized_ids = _normalize_cost_ids(items)
 
     snap_repo = MLCostsSnapshotRepository(session)
+    tiny_costs = await _load_tiny_costs(session)
     ok = 0
     skipped_no_data = 0
     skipped_invalid_id = 0
@@ -246,7 +316,7 @@ async def refresh_all_from_bulk(
             skipped_invalid_id += 1
             logger.warning("cost_refresh_invalid_mlb_id", mlb_id=mlb_id)
             continue
-        await snap_repo.upsert(mlb_id=mlb_id, **_row_kwargs(row.get("sku") or "", row))
+        await snap_repo.upsert(mlb_id=mlb_id, **_row_kwargs(row.get("sku") or "", row, tiny_costs))
         upserted_ids.add(mlb_id)
         ok += 1
         if (i + 1) % batch_size == 0:
@@ -279,21 +349,31 @@ async def refresh_all_from_bulk(
         )
     ).all()
     sku_fallback = 0
+    missing_costs: dict[str, Decimal] = {}
     for mlb_id, listing_sku in listings:
         if mlb_id in upserted_ids:
             continue
         row = sku_rows.get(str(listing_sku).strip())
         if row is None:
+            tiny_cost = tiny_costs.get(str(listing_sku).strip())
+            if tiny_cost is not None:
+                missing_costs[mlb_id] = tiny_cost
             continue
-        await snap_repo.upsert(mlb_id=mlb_id, **_row_kwargs(str(listing_sku).strip(), row))
+        await snap_repo.upsert(
+            mlb_id=mlb_id, **_row_kwargs(str(listing_sku).strip(), row, tiny_costs)
+        )
         sku_fallback += 1
         logger.info("cost_refresh_sku_fallback", mlb_id=mlb_id, sku=listing_sku)
+    tiny_rows = await _tiny_cost_rows(session, missing_costs) if missing_costs else []
+    for tiny_row in tiny_rows:
+        await snap_repo.upsert(**tiny_row)
     await session.commit()
 
     stats = {
         "received": received,
         "upserted": ok,
         "sku_fallback_upserts": sku_fallback,
+        "tiny_cost_upserts": len(tiny_rows),
         "skipped_no_data": skipped_no_data,
         "skipped_invalid_id": skipped_invalid_id,
     }
