@@ -2195,8 +2195,27 @@ class MLPromoMarginRulesORM(Base):
         Boolean, nullable=False, server_default=text("true")
     )
     min_stock: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("3"))
+    discount_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    max_discount_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    burn_off_discount_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    burn_off_max_discount_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
     created_by: Mapped[str] = mapped_column(String(120), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class MLPromoListingLimitsORM(Base):
+    """Limits the user set for one listing. They replace the general ones."""
+
+    __tablename__ = "ml_promo_listing_limits"
+
+    mlb_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    discount_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    max_discount_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    min_margin_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

@@ -130,7 +130,7 @@ async def test_create_discount_unanswered_is_not_recorded_as_active() -> None:
     service = MagicMock()
     service.create_price_discount = AsyncMock(return_value={"status_code": None, "response": "?"})
     session = MagicMock(
-        get=AsyncMock(side_effect=[None, SimpleNamespace(status="active")]),
+        get=AsyncMock(side_effect=[None, SimpleNamespace(status="active"), None]),
         scalar=AsyncMock(return_value=None),
         execute=AsyncMock(),
     )
