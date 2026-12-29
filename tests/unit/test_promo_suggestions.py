@@ -252,3 +252,17 @@ def test_price_that_reaches_the_minimum_also_pays_for_the_ads() -> None:
     assert without_ads is not None
     assert priced.price > without_ads.price
     assert Decimal(10) <= priced.pct < Decimal("10.1")
+
+
+def test_rows_carry_the_catalog_and_the_visits() -> None:
+    [row] = serialize_active(
+        _listing(
+            active=(_campaign(95),),
+            is_catalog=True,
+            catalog_status="winning",
+            winner_price=Decimal(95),
+            visits_30d=120,
+        )
+    )
+    assert (row["is_catalog"], row["catalog_status"]) == (True, "winning")
+    assert (row["winner_price"], row["visits_30d"]) == (Decimal(95), 120)

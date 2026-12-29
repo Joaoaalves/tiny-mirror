@@ -127,6 +127,11 @@ class Listing:
     price_to_win: Decimal | None
     fees: Fees
     active: tuple[ActivePromo, ...] = ()
+    is_catalog: bool = False
+    # Empty when the catalog was not read lately.
+    catalog_status: str | None = None
+    winner_price: Decimal | None = None
+    visits_30d: int | None = None
 
     @property
     def by_price(self) -> list[ActivePromo]:
@@ -344,6 +349,10 @@ def _serialize_listing(listing: Listing) -> dict[str, Any]:
         "last_sale": listing.last_sale,
         "is_burn_off": listing.is_burn_off,
         "price_to_win": listing.price_to_win,
+        "is_catalog": listing.is_catalog,
+        "catalog_status": listing.catalog_status,
+        "winner_price": listing.winner_price,
+        "visits_30d": listing.visits_30d,
     }
 
 
