@@ -23,7 +23,6 @@ from tiny_mirror.api.routers.health import router as health_router
 from tiny_mirror.api.routers.ml_promo_board import router as ml_promo_board_router
 from tiny_mirror.api.routers.ml_promo_overview import router as ml_promo_overview_router
 from tiny_mirror.api.routers.ml_promo_rules import router as ml_promo_rules_router
-from tiny_mirror.api.routers.ml_promo_suggestions import router as ml_promo_suggestions_router
 from tiny_mirror.api.routers.ml_promotions import router as ml_promotions_router
 from tiny_mirror.api.routers.orders import router as orders_router
 from tiny_mirror.api.routers.products import router as products_router
@@ -249,12 +248,6 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         ml_promo_board_router,
-        prefix="/ml-promotions",
-        tags=["ML Promotions"],
-        dependencies=protected,
-    )
-    app.include_router(
-        ml_promo_suggestions_router,
         prefix="/ml-promotions",
         tags=["ML Promotions"],
         dependencies=protected,

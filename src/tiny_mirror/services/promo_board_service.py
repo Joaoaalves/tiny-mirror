@@ -15,8 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from tiny_mirror.services.ml_promotion_service import PRICE_EDITABLE_TYPES
-from tiny_mirror.services.promo_margin_service import Limits, MarginRules
-from tiny_mirror.services.promo_suggestion_service import (
+from tiny_mirror.services.promo_listing_service import (
     INDIVIDUAL_DISCOUNT,
     SUGGESTED_TYPES,
     Action,
@@ -25,6 +24,7 @@ from tiny_mirror.services.promo_suggestion_service import (
     Offer,
     Priced,
 )
+from tiny_mirror.services.promo_margin_service import Limits, MarginRules
 
 # ML only takes a promotion that is at least 5% below the full price.
 _MAX_PROMO_SHARE = Decimal("0.95")

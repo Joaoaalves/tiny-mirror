@@ -1,46 +1,27 @@
-"""Promotions worth entering today. Reading only: applying uses the existing write routes."""
+"""Reads every active listing with its costs, sales, visits and promotions."""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal
 
-import structlog
-from fastapi import APIRouter, Depends, status
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tiny_mirror.api.dependencies import db_session
-from tiny_mirror.api.routers.ml_promo_rules import PromoRulesIn
 from tiny_mirror.api.routers.ml_promotions import DecisionOut, list_available_promotions
 from tiny_mirror.infrastructure.orm.models import (
     MLCostsSnapshotORM,
     MLFlexFeeCalibrationORM,
-    MLPromoSuggestionDismissalORM,
 )
 from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
 from tiny_mirror.services.pricing_service import apply_flex_calibration
-from tiny_mirror.services.promo_margin_service import BURN_OFF_STATUS, load_margin_rules
-from tiny_mirror.services.promo_suggestion_service import (
-    INDIVIDUAL_DISCOUNT,
+from tiny_mirror.services.promo_listing_service import (
     ActivePromo,
     Fees,
     Listing,
     Offer,
-    Suggestions,
-    serialize,
-    suggest_all,
 )
-
-logger = structlog.get_logger(__name__)
-
-router = APIRouter(prefix="/suggestions")
-
-DISMISSED_FOR = timedelta(days=30)
+from tiny_mirror.services.promo_margin_service import BURN_OFF_STATUS
 
 # The catalog is read daily; an old reading says nothing about today's dispute.
 _LISTINGS_SQL = text(
@@ -48,9 +29,7 @@ _LISTINGS_SQL = text(
     SELECT l.mlb_id, l.sku, l.title, l.thumbnail, l.permalink, l.price, l.logistic_type,
            l.linked_mlb_ids, COALESCE(l.available_quantity, 0) stock,
            COALESCE(c.catalog_listing, false) is_catalog,
-           fresh.status catalog_status, fresh.winner_price,
-           CASE WHEN fresh.status IN ('competing', 'losing') THEN fresh.price_to_win
-           END price_to_win,
+           fresh.status catalog_status,
            (SELECT p.manual_status FROM products p
              WHERE p.sku = l.sku AND p.situation IN ('A', 'I') LIMIT 1) manual_status
       FROM ml_listings l
@@ -82,12 +61,6 @@ _ACTIVE_SQL = text(
        AND (finish_date IS NULL OR finish_date > now())
     """
 )
-_INDIVIDUAL_SQL = text(
-    """
-    SELECT mlb_id, min_price, max_price FROM ml_promotions
-     WHERE promotion_type = 'PRICE_DISCOUNT' AND status = 'candidate' AND max_price > 0
-    """
-)
 
 
 async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer]]]:
@@ -117,18 +90,6 @@ async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer
     for d in await list_available_promotions(session):
         if d.target_price and d.decision_kind != "panel_only":
             offers[d.mlb_id].append(_offer(d))
-    for r in (await session.execute(_INDIVIDUAL_SQL)).all():
-        offers[r.mlb_id].append(
-            Offer(
-                r.mlb_id,
-                INDIVIDUAL_DISCOUNT,
-                None,
-                None,
-                price=r.max_price,
-                min_price=r.min_price,
-                max_price=r.max_price,
-            )
-        )
 
     out = []
     for row in rows.values():
@@ -163,10 +124,8 @@ async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer
                     sold_30d=sum(s.sold_30d for s in sold),
                     last_sale=max((s.last_sale for s in sold), default=None),
                     is_burn_off=row.manual_status == BURN_OFF_STATUS,
-                    price_to_win=row.price_to_win,
                     is_catalog=row.is_catalog,
                     catalog_status=row.catalog_status,
-                    winner_price=row.winner_price,
                     visits_30d=sum(seen) if seen else None,
                     fees=Fees(
                         snapshot.base_cost,
@@ -193,97 +152,6 @@ def _offer(d: DecisionOut) -> Offer:
         rebate=((d.list_price or Decimal(0)) * (d.meli_percentage or Decimal(0)) / 100).quantize(
             Decimal("0.01")
         ),
-        min_price=d.min_price,
-        max_price=d.max_price,
         starts_at=d.promo_start_date,
         ends_at=d.promo_finish_date,
     )
-
-
-async def _dismissed(session: AsyncSession) -> frozenset[tuple[str, str]]:
-    rows = await session.execute(
-        select(MLPromoSuggestionDismissalORM.mlb_id, MLPromoSuggestionDismissalORM.reason).where(
-            MLPromoSuggestionDismissalORM.dismissed_at > func.now() - DISMISSED_FOR
-        )
-    )
-    return frozenset((r.mlb_id, r.reason) for r in rows)
-
-
-def _counts(found: Suggestions) -> dict[str, int]:
-    return {
-        "recommended": len(found.recommended),
-        "decisions": len(found.decisions),
-        "disputes_at_a_loss": found.disputes_at_a_loss,
-        "dismissed": found.dismissed,
-    }
-
-
-@router.get("")
-async def list_suggestions(session: AsyncSession = Depends(db_session)) -> dict[str, Any]:
-    rules = await load_margin_rules(session)
-    found = suggest_all(
-        await load_listings(session),
-        rules,
-        now=datetime.now(UTC),
-        dismissed=await _dismissed(session),
-    )
-    return {
-        "has_rules": rules.min_margin_pct is not None,
-        "min_margin_pct": rules.min_margin_pct,
-        "burn_off_min_margin_pct": rules.burn_off_min_margin_pct,
-        "counts": _counts(found),
-        "recommended": [serialize(s) for s in found.recommended],
-        "decisions": [serialize(s) for s in found.decisions],
-    }
-
-
-@router.post("/preview")
-async def preview_rules(
-    body: PromoRulesIn, session: AsyncSession = Depends(db_session)
-) -> dict[str, int]:
-    """What these rules would suggest today, without saving them."""
-    found = suggest_all(
-        await load_listings(session),
-        body.to_rules(),
-        now=datetime.now(UTC),
-        dismissed=await _dismissed(session),
-    )
-    return _counts(found)
-
-
-class DismissalIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    mlb_id: str = Field(min_length=3, max_length=20)
-    reason: Literal["dispute", "idle", "burn_off", "below_minimum", "loss"]
-    decided_by: str = Field(min_length=1, max_length=120)
-
-
-@router.post("/dismiss", status_code=status.HTTP_204_NO_CONTENT)
-async def dismiss_suggestion(
-    body: DismissalIn, session: AsyncSession = Depends(db_session)
-) -> None:
-    await session.execute(
-        pg_insert(MLPromoSuggestionDismissalORM)
-        .values(mlb_id=body.mlb_id, reason=body.reason, dismissed_by=body.decided_by)
-        .on_conflict_do_update(
-            index_elements=["mlb_id", "reason"],
-            set_={"dismissed_by": body.decided_by, "dismissed_at": func.now()},
-        )
-    )
-    await session.commit()
-    logger.info("promo.suggestion_dismissed", **body.model_dump())
-
-
-@router.post("/restore", status_code=status.HTTP_204_NO_CONTENT)
-async def restore_suggestion(
-    body: DismissalIn, session: AsyncSession = Depends(db_session)
-) -> None:
-    await session.execute(
-        delete(MLPromoSuggestionDismissalORM).where(
-            MLPromoSuggestionDismissalORM.mlb_id == body.mlb_id,
-            MLPromoSuggestionDismissalORM.reason == body.reason,
-        )
-    )
-    await session.commit()
-    logger.info("promo.suggestion_restored", **body.model_dump())
