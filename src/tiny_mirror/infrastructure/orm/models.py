@@ -2220,6 +2220,57 @@ class MLPromoListingLimitsORM(Base):
     )
 
 
+class MLPromoPlanORM(Base):
+    """Changes prepared for the user. Nothing is sent to ML before they confirm."""
+
+    __tablename__ = "ml_promo_plans"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    requester: Mapped[str] = mapped_column(String(120), nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="draft")
+    campaign_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    campaign_start: Mapped[date | None] = mapped_column(Date, nullable=True)
+    campaign_end: Mapped[date | None] = mapped_column(Date, nullable=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    left_out: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default="[]"
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class MLPromoPlanItemORM(Base):
+    """One change of a plan, in one listing."""
+
+    __tablename__ = "ml_promo_plan_items"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    plan_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("ml_promo_plans.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    mlb_id: Mapped[str] = mapped_column(String(20), nullable=False)
+    sku: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    promo_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    promo_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    promo_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    price_before: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    discount_pct: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    margin: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    margin_pct: Mapped[Decimal | None] = mapped_column(Numeric(7, 2), nullable=True)
+    limits: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="waiting")
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class MLListingAdsCostORM(Base):
     """What a listing spent on ads in the window. Rewritten as a whole on every sync."""
 

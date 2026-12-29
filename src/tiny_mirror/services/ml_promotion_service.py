@@ -21,7 +21,7 @@ import json
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -496,6 +496,7 @@ class MLPromotionService:
         body: dict[str, Any] | None = None,
         extra_params: dict[str, str] | None = None,
         timeout: float = 30.0,
+        url: str | None = None,
     ) -> dict[str, Any]:
         """Single funnel for EVERY seller-promotions write (POST/DELETE).
 
@@ -511,7 +512,7 @@ class MLPromotionService:
         where ``response`` is the parsed JSON when available (raw text
         otherwise) and ``error`` is one of None/"http"/"transport".
         """
-        url = f"{ML_API_BASE}/seller-promotions/items/{mlb_id}"
+        url = url or f"{ML_API_BASE}/seller-promotions/items/{mlb_id}"
         params: dict[str, str] = {"app_version": "v2", **(extra_params or {})}
         log = logger.bind(
             op=op,
@@ -1257,6 +1258,25 @@ class MLPromotionService:
                 continue
             out.append(p)
         return out
+
+    async def create_seller_campaign(
+        self, *, name: str, start_date: date, finish_date: date
+    ) -> dict[str, Any]:
+        """Creates the seller's own campaign, still without listings. ML takes the dates in
+        local time, without an offset."""
+        return await self._ml_write(
+            "POST",
+            "",
+            op="create_seller_campaign",
+            url=f"{ML_API_BASE}/seller-promotions/promotions",
+            body={
+                "promotion_type": "SELLER_CAMPAIGN",
+                "sub_type": "FLEXIBLE_PERCENTAGE",
+                "name": name,
+                "start_date": f"{start_date.isoformat()}T00:00:00",
+                "finish_date": f"{finish_date.isoformat()}T23:59:59",
+            },
+        )
 
     async def list_campaign_candidates(
         self, promotion_id: str, promotion_type: str, *, status: str = "candidate"

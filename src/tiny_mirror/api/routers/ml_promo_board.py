@@ -93,7 +93,7 @@ async def _dismissed(session: AsyncSession) -> frozenset[tuple[str, str]]:
     return frozenset((r.mlb_id, r.reason) for r in rows)
 
 
-async def _board(session: AsyncSession, rules: MarginRules) -> list[BoardRow]:
+async def load_board(session: AsyncSession, rules: MarginRules) -> list[BoardRow]:
     return build_board(
         await load_listings(session),
         rules,
@@ -107,7 +107,7 @@ async def _board(session: AsyncSession, rules: MarginRules) -> list[BoardRow]:
 @router.get("")
 async def list_listings(session: AsyncSession = Depends(db_session)) -> dict[str, Any]:
     rules = await load_margin_rules(session)
-    rows = await _board(session, rules)
+    rows = await load_board(session, rules)
     return {
         "has_rules": rules.are_complete,
         "counts": counts(rows),
@@ -120,7 +120,7 @@ async def preview_rules(
     body: PromoRulesIn, session: AsyncSession = Depends(db_session)
 ) -> dict[str, int]:
     """What these rules would change today, without saving them."""
-    return counts(await _board(session, body.to_rules()))
+    return counts(await load_board(session, body.to_rules()))
 
 
 class DismissalIn(BaseModel):

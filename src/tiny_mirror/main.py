@@ -22,6 +22,8 @@ from tiny_mirror.api.routers.fulfillment import router as fulfillment_router
 from tiny_mirror.api.routers.health import router as health_router
 from tiny_mirror.api.routers.ml_promo_board import router as ml_promo_board_router
 from tiny_mirror.api.routers.ml_promo_overview import router as ml_promo_overview_router
+from tiny_mirror.api.routers.ml_promo_plan_runner import mark_interrupted_plans
+from tiny_mirror.api.routers.ml_promo_plans import router as ml_promo_plans_router
 from tiny_mirror.api.routers.ml_promo_rules import router as ml_promo_rules_router
 from tiny_mirror.api.routers.ml_promotions import router as ml_promotions_router
 from tiny_mirror.api.routers.orders import router as orders_router
@@ -185,6 +187,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         await check_and_trigger_initial_sync(app)
 
+        await mark_interrupted_plans()
         logger.info("tiny-mirror started successfully")
 
         yield
@@ -248,6 +251,12 @@ def create_app() -> FastAPI:
     )
     app.include_router(
         ml_promo_board_router,
+        prefix="/ml-promotions",
+        tags=["ML Promotions"],
+        dependencies=protected,
+    )
+    app.include_router(
+        ml_promo_plans_router,
         prefix="/ml-promotions",
         tags=["ML Promotions"],
         dependencies=protected,
