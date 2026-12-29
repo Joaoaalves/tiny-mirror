@@ -6,7 +6,7 @@ Nothing here writes to Mercado Livre: applying uses the existing write routes.
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -18,8 +18,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tiny_mirror.api.dependencies import db_session
+from tiny_mirror.api.routers.ml_promo_listing_loader import load_listings
 from tiny_mirror.api.routers.ml_promo_rules import PromoRulesIn
-from tiny_mirror.api.routers.ml_promo_suggestions import DISMISSED_FOR, load_listings
 from tiny_mirror.infrastructure.orm.models import (
     MLListingORM,
     MLPromoListingLimitsORM,
@@ -32,17 +32,19 @@ from tiny_mirror.services.promo_board_service import (
     counts,
     serialize_row,
 )
+from tiny_mirror.services.promo_listing_service import INDIVIDUAL_DISCOUNT, Offer
 from tiny_mirror.services.promo_margin_service import (
     Limits,
     MarginRules,
     load_margin_rules,
     promo_margin,
 )
-from tiny_mirror.services.promo_suggestion_service import INDIVIDUAL_DISCOUNT, Offer
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/listings")
+
+DISMISSED_FOR = timedelta(days=30)
 
 _SCHEDULED_SQL = text(
     """

@@ -21,8 +21,8 @@ from tiny_mirror.services.promo_board_service import (
     discount_pct,
     serialize_row,
 )
+from tiny_mirror.services.promo_listing_service import Action, ActivePromo, Fees, Listing, Offer
 from tiny_mirror.services.promo_margin_service import Limits, MarginRules
-from tiny_mirror.services.promo_suggestion_service import Action, ActivePromo, Fees, Listing, Offer
 
 pytestmark = pytest.mark.unit
 
@@ -45,7 +45,6 @@ def _listing(**changes: Any) -> Listing:
         sold_30d=4,
         last_sale=date(2026, 12, 20),
         is_burn_off=False,
-        price_to_win=None,
         fees=FEES,
     )
     return replace(base, **changes)
