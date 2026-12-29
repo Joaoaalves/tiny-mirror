@@ -16,7 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tiny_mirror.database import AsyncSessionLocal
 from tiny_mirror.exceptions import MLPromotionsReadError
 from tiny_mirror.infrastructure.orm.models import MLPromotionORM
-from tiny_mirror.services.promotion_mirror_service import PromotionMirrorService
+from tiny_mirror.services.promotion_mirror_service import (
+    INDIVIDUAL_DISCOUNT,
+    PromotionMirrorService,
+    mark_exited,
+    mark_individual_discount_started,
+)
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
@@ -136,3 +141,37 @@ async def test_ended_enrollment_is_finished_and_can_come_back(session: AsyncSess
     await _mirror([{**discount, "status": "candidate", "price": 0}]).sync_mlb(session, MLB, "SKU")
     [row] = await _rows(session)
     assert (row.status, row.enrolled_at, row.finish_date) == ("candidate", None, None)
+
+
+async def test_individual_discount_shows_up_before_ml_lists_it(session: AsyncSession) -> None:
+    offer = {"type": INDIVIDUAL_DISCOUNT, "status": "candidate", "price": 0, "original_price": 80}
+    await _mirror([offer]).sync_mlb(session, MLB, "SKU")
+    await mark_individual_discount_started(session, mlb_id=MLB, sku="SKU", price=Decimal("70"))
+    await session.commit()
+    [row] = await _rows(session)
+    assert (row.status, row.price) == ("started", Decimal("70.00"))
+
+    await _mirror([offer]).sync_mlb(session, MLB, "SKU")
+    [row] = await _rows(session)
+    assert (row.status, row.price) == ("started", Decimal("70.00"))
+
+
+async def test_individual_discount_never_offered_before_is_created(session: AsyncSession) -> None:
+    finish = NOW + timedelta(days=5)
+    await mark_individual_discount_started(
+        session, mlb_id=MLB, sku="SKU", price=Decimal("70"), finish_date=finish
+    )
+    await session.commit()
+    [row] = await _rows(session)
+    assert (row.promo_key, row.status, row.finish_date) == (INDIVIDUAL_DISCOUNT, "started", finish)
+
+
+async def test_exit_only_touches_the_promotion_left(session: AsyncSession) -> None:
+    await _mirror([{**CAMPAIGN, "status": "started"}]).sync_mlb(session, MLB, "SKU")
+    await mark_individual_discount_started(session, mlb_id=MLB, sku="SKU", price=Decimal("70"))
+    await mark_exited(session, mlb_id=MLB, promo_key=INDIVIDUAL_DISCOUNT)
+    await session.commit()
+    assert {r.promo_key: r.status for r in await _rows(session)} == {
+        "C-1": "started",
+        INDIVIDUAL_DISCOUNT: "candidate",
+    }

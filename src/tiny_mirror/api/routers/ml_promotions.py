@@ -60,7 +60,12 @@ from tiny_mirror.services.promo_margin_service import (
     ensure_min_margin,
     promo_margin,
 )
-from tiny_mirror.services.promotion_mirror_service import PromotionMirrorService
+from tiny_mirror.services.promotion_mirror_service import (
+    INDIVIDUAL_DISCOUNT,
+    PromotionMirrorService,
+    mark_exited,
+    mark_individual_discount_started,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -3134,6 +3139,14 @@ async def create_price_discount_direct(
         promo_finish_date=_parse_iso_dt(body.finish_date),
         reason="PRICE_DISCOUNT criada manualmente pelo operador",
     )
+    await mark_individual_discount_started(
+        session,
+        mlb_id=body.mlb_id,
+        sku=sku,
+        price=body.deal_price,
+        start_date=_parse_iso_dt(body.start_date),
+        finish_date=_parse_iso_dt(body.finish_date),
+    )
     await session.commit()
     _done("created", ml_status_code=sc, elapsed_ms=round((time.monotonic() - started) * 1000))
     return result
@@ -4076,6 +4089,9 @@ async def reprice_listing(
         decided_by=body.decided_by,
         context=ctx,
     )
+    await mark_individual_discount_started(
+        session, mlb_id=body.mlb_id, sku=sku, price=body.new_price
+    )
     await session.commit()
     _done(
         "repriced",
@@ -4240,17 +4256,13 @@ async def exit_promotion_endpoint(
     await MLPromoDecisionRepository(session).expire_started(
         mlb_id=body.mlb_id, promo_id=body.promo_id, promo_type=body.promo_type
     )
-    # NOSSO banco passa a mandar: limpa o marcador de inscrição e rebaixa o status
-    # pra a promo sair de Inscritas na hora (sem isso, o enrolled_at preservaria
-    # 'started' no sync e ela ficaria presa em Inscritas mesmo após sair).
-    if body.promo_id:
-        await session.execute(
-            text(
-                "UPDATE ml_promotions SET enrolled_at=NULL, status='candidate', "
-                "updated_at=now() WHERE mlb_id=:m AND promotion_id=:p"
-            ),
-            {"m": body.mlb_id, "p": body.promo_id},
-        )
+    # Sem limpar o enrolled_at, o próximo sync preservaria 'started' e a promoção
+    # ficaria presa em Inscritas.
+    await mark_exited(
+        session,
+        mlb_id=body.mlb_id,
+        promo_key=body.promo_id or (body.promo_type or INDIVIDUAL_DISCOUNT).upper(),
+    )
     await session.commit()
     _done("exited", ml_status_code=sc, elapsed_ms=round((time.monotonic() - started) * 1000))
     return result
@@ -4645,6 +4657,9 @@ async def modify_promotion_endpoint(
                 await MLPromoDecisionRepository(session).expire_started(
                     mlb_id=body.mlb_id, promo_id=body.promo_id, promo_type=promo_type_u
                 )
+                await mark_exited(
+                    session, mlb_id=body.mlb_id, promo_key=body.promo_id or promo_type_u
+                )
                 await session.commit()
                 _done(
                     "resubscribe_scheduled",
@@ -4735,6 +4750,10 @@ async def modify_promotion_endpoint(
                 "enrolled_at=now(), updated_at=now() WHERE mlb_id=:m AND promotion_id=:p"
             ),
             {"m": body.mlb_id, "p": body.promo_id, "price": body.new_price},
+        )
+    elif promo_type_u == INDIVIDUAL_DISCOUNT and body.new_price is not None:
+        await mark_individual_discount_started(
+            session, mlb_id=body.mlb_id, sku=sku, price=body.new_price
         )
     if resubscribed:
         # Visibilidade no dock: registra a re-inscrição imediata como concluída.

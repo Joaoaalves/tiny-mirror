@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal
 from typing import Any
 
@@ -28,6 +28,11 @@ BURN_OFF_STATUS = "queima"
 class MarginRules:
     min_margin_pct: Decimal | None = None
     burn_off_min_margin_pct: Decimal | None = None
+    dispute_enabled: bool = True
+    idle_enabled: bool = True
+    idle_days: int = 30
+    burn_off_enabled: bool = True
+    min_stock: int = 3
 
     def minimum_for(self, manual_status: str | None) -> Decimal | None:
         if manual_status == BURN_OFF_STATUS and self.burn_off_min_margin_pct is not None:
@@ -54,7 +59,7 @@ async def load_margin_rules(session: AsyncSession) -> MarginRules:
     row = await latest_margin_rules(session)
     if row is None:
         return MarginRules()
-    return MarginRules(row.min_margin_pct, row.burn_off_min_margin_pct)
+    return MarginRules(**{f.name: getattr(row, f.name) for f in fields(MarginRules)})
 
 
 async def latest_margin_rules(session: AsyncSession) -> MLPromoMarginRulesORM | None:
