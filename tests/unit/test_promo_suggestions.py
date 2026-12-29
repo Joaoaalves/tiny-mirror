@@ -221,3 +221,34 @@ def test_active_promotions_show_the_one_that_sets_the_price_first() -> None:
         ("SELLER_CAMPAIGN", False),
     ]
     assert rows[0]["result"]["price"] == Decimal(90)
+
+
+def test_ads_spend_per_sale_comes_out_of_every_margin() -> None:
+    with_ads = replace(FEES, ads_cost=Decimal("4.29"))
+    assert FEES.at(Decimal(100)).value - with_ads.at(Decimal(100)).value == Decimal("4.29")
+
+    [suggestion] = suggest_all(
+        [(_listing(price_to_win=Decimal(90), fees=with_ads), [_smart(88)])], RULES, now=NOW
+    ).recommended
+    assert serialize(suggestion)["result"]["ads"] == Decimal("4.29")
+
+
+def test_ads_can_push_a_promotion_below_the_minimum() -> None:
+    def reasons(ads: int) -> tuple[int, int]:
+        fees = replace(FEES, ads_cost=Decimal(ads))
+        found = suggest_all(
+            [(_listing(price_to_win=Decimal(90), fees=fees), [_smart(88)])], RULES, now=NOW
+        )
+        return len(found.recommended), len(found.decisions)
+
+    assert reasons(0) == (1, 0)
+    assert reasons(9) == (0, 1)
+
+
+def test_price_that_reaches_the_minimum_also_pays_for_the_ads() -> None:
+    priced = replace(FEES, ads_cost=Decimal(6)).cheapest_with(Decimal(10))
+    assert priced is not None
+    without_ads = FEES.cheapest_with(Decimal(10))
+    assert without_ads is not None
+    assert priced.price > without_ads.price
+    assert Decimal(10) <= priced.pct < Decimal("10.1")

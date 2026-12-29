@@ -45,6 +45,7 @@ from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
 )
 from tiny_mirror.redis_client import get_redis
 from tiny_mirror.services import feature_flags
+from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
 from tiny_mirror.services.ml_promotion_service import (
     CO_PARTICIPATION_TYPES,
     EDITABLE_INPLACE_TYPES,
@@ -210,6 +211,8 @@ class CapOut(BaseModel):
     # Nominal ML commission schedule (price-banded) for Flex listings — matches
     # Mercado Turbo's per-price tarifa. Null ⇒ use the flat commission_pct.
     commission_bands: Any | None = None
+    # Average ads spend per unit sold; already deducted from the margins below.
+    ads_cost: Decimal = Decimal(0)
     margin_at_floor_value: Decimal | None = None
     margin_at_floor_pct: Decimal | None = None
     # Joined from ml_catalog_status (price_to_win / buy-box).
@@ -251,6 +254,8 @@ class CostSnapshotOut(BaseModel):
     # Nominal ML commission schedule (price-banded) for Flex listings — matches
     # Mercado Turbo's per-price tarifa. Null ⇒ use the flat commission_pct.
     commission_bands: Any | None = None
+    # Average ads spend per unit sold, to deduct from the margin.
+    ads_cost: Decimal = Decimal(0)
 
 
 class ActionOut(BaseModel):
@@ -700,7 +705,7 @@ class _CapEnrichment:
     """Everything ``_enrich_cap_from`` reads, pre-loaded for a whole page of caps.
 
     Each map is keyed by ``mlb_id`` (ML-side rows) or ``sku`` (Tiny-side rows),
-    so enriching N caps costs a fixed 7 queries instead of ~8 per cap."""
+    so enriching N caps costs a fixed 8 queries instead of ~8 per cap."""
 
     snapshots: dict[str, Any] = field(default_factory=dict)
     listings: dict[str, Any] = field(default_factory=dict)
@@ -709,6 +714,7 @@ class _CapEnrichment:
     manual_status: dict[str, str | None] = field(default_factory=dict)
     tiny_cost: dict[str, Any] = field(default_factory=dict)
     stock: dict[str, dict[str, int]] = field(default_factory=dict)
+    ads_cost: dict[str, Decimal] = field(default_factory=dict)
 
 
 # Per-row lookups by sku used ``... WHERE sku = :sku LIMIT 1`` with no ORDER BY,
@@ -727,7 +733,7 @@ _TINY_COST_BY_SKU_SQL = (
 
 
 async def _load_cap_enrichment(session: AsyncSession, caps: list[Any]) -> _CapEnrichment:
-    """Batch-load the enrichment inputs for ``caps`` (7 queries total)."""
+    """Batch-load the enrichment inputs for ``caps`` (8 queries total)."""
     from sqlalchemy import select
 
     from tiny_mirror.infrastructure.orm.models import (
@@ -751,6 +757,7 @@ async def _load_cap_enrichment(session: AsyncSession, caps: list[Any]) -> _CapEn
     data.listings = await by_mlb(MLListingORM)
     data.calibrations = await by_mlb(MLFlexFeeCalibrationORM)
     data.catalog = await by_mlb(MLCatalogStatusORM)
+    data.ads_cost = await ads_cost_per_sale(session, mlb_ids)
     if skus:
         data.manual_status = {
             r[0]: r[1]
@@ -800,6 +807,7 @@ def _enrich_cap_from(data: _CapEnrichment, cap: Any) -> CapOut:
     out.commission_pct = eff_commission_pct
     out.freight_bands = eff_freight_bands
     out.commission_bands = eff_commission_bands
+    out.ads_cost = data.ads_cost.get(cap.mlb_id, Decimal(0))
 
     # Status manual do produto (cores da planilha GERAL → products.manual_status).
     out.manual_status = data.manual_status.get(cap.sku)
@@ -826,6 +834,7 @@ def _enrich_cap_from(data: _CapEnrichment, cap: Any) -> CapOut:
                 commission_pct=eff_commission_pct,
                 freight_bands=eff_freight_bands,
                 commission_bands=eff_commission_bands,
+                ads_cost=out.ads_cost,
             )
             out.margin_at_floor_value = breakdown.margin_value
             out.margin_at_floor_pct = breakdown.margin_pct
@@ -1066,6 +1075,7 @@ async def _snapshot_out(row: Any, session: AsyncSession) -> CostSnapshotOut:
     if eff_bands is not None:
         out.freight_bands = eff_bands
     out.commission_bands = eff_comm_bands
+    out.ads_cost = (await ads_cost_per_sale(session, [row.mlb_id])).get(row.mlb_id, Decimal(0))
     return out
 
 
@@ -1423,6 +1433,7 @@ async def profitability(
     if not snapshots:
         raise HTTPException(status_code=404, detail=f"no cost snapshot for sku={sku}")
 
+    ads = await ads_cost_per_sale(session, [snap.mlb_id for snap in snapshots])
     out: list[dict[str, Any]] = []
     for snap in snapshots:
         if snap.base_cost is None or snap.commission_pct is None or snap.list_price is None:
@@ -1455,6 +1466,7 @@ async def profitability(
                     list_price=snap.list_price,
                     meli_banca_pct=meli_banca_pct,
                     commission_bands=eff_comm_bands,
+                    ads_cost=ads.get(snap.mlb_id, 0),
                 )
             breakdown = margin_at_price(
                 price=effective_price,
@@ -1464,6 +1476,7 @@ async def profitability(
                 list_price=snap.list_price,
                 meli_banca_pct=meli_banca_pct,
                 commission_bands=eff_comm_bands,
+                ads_cost=ads.get(snap.mlb_id, 0),
             )
         except PricingDataError as exc:
             out.append({"mlb_id": snap.mlb_id, "error": str(exc)})
@@ -4944,6 +4957,7 @@ async def catalog_competitors(
 
     # Flex: calibrated freight + nominal commission schedule (= Mercado Turbo).
     _eff_comm, _eff_bands, _eff_comm_bands = await effective_fees(session, mlb_id, snap)
+    _ads_cost = (await ads_cost_per_sale(session, [mlb_id])).get(mlb_id, Decimal(0))
 
     def _margin(price: float | None) -> dict[str, float] | None:
         if (
@@ -4961,6 +4975,7 @@ async def catalog_competitors(
                 commission_pct=_eff_comm,
                 freight_bands=_eff_bands,
                 commission_bands=_eff_comm_bands,
+                ads_cost=_ads_cost,
             )
             return {"pct": float(b.margin_pct), "value": float(b.margin_value)}
         except Exception:  # pragma: no cover — dados de custo incompletos

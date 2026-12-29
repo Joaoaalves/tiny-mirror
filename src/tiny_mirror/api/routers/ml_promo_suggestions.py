@@ -22,6 +22,7 @@ from tiny_mirror.infrastructure.orm.models import (
     MLFlexFeeCalibrationORM,
     MLPromoSuggestionDismissalORM,
 )
+from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
 from tiny_mirror.services.pricing_service import apply_flex_calibration
 from tiny_mirror.services.promo_margin_service import BURN_OFF_STATUS, load_margin_rules
 from tiny_mirror.services.promo_suggestion_service import (
@@ -86,6 +87,8 @@ async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer
     snapshots = {s.mlb_id: s for s in await session.scalars(select(MLCostsSnapshotORM))}
     calibrations = {c.mlb_id: c for c in await session.scalars(select(MLFlexFeeCalibrationORM))}
 
+    ads = await ads_cost_per_sale(session)
+
     active: dict[str, list[ActivePromo]] = defaultdict(list)
     for r in (await session.execute(_ACTIVE_SQL)).all():
         active[r.mlb_id].append(
@@ -148,7 +151,13 @@ async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer
                     last_sale=max((s.last_sale for s in sold), default=None),
                     is_burn_off=row.manual_status == BURN_OFF_STATUS,
                     price_to_win=row.price_to_win,
-                    fees=Fees(snapshot.base_cost, commission_pct, freight_bands, commission_bands),
+                    fees=Fees(
+                        snapshot.base_cost,
+                        commission_pct,
+                        freight_bands,
+                        commission_bands,
+                        ads_cost=ads.get(row.mlb_id, Decimal(0)),
+                    ),
                     active=tuple(p for p in active[row.mlb_id] if p.price < row.price),
                 ),
                 offers[row.mlb_id],

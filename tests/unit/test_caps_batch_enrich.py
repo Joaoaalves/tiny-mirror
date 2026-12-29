@@ -171,7 +171,7 @@ class _Result:
 
 
 class _FakeSession:
-    """Serves the loader's 7 statements; records every execute."""
+    """Serves the loader's 8 statements; records every execute."""
 
     def __init__(self) -> None:
         self.calls: list[Any] = []
@@ -203,6 +203,8 @@ class _FakeSession:
                     for s in params["skus"]
                 ]
             )
+        if "ml_listing_ads_costs" in sql:
+            return _Result([SimpleNamespace(mlb_id="MLB1", per_sale=Decimal("2.50"))])
         raise AssertionError(f"unexpected SQL {sql}")
 
 
@@ -211,7 +213,8 @@ async def test_loader_uses_fixed_query_budget() -> None:
     session = _FakeSession()
     caps = [_cap("MLB1", "SKU1"), _cap("MLB2", "SKU1"), _cap("MLB3", "SKU2")]
     out = await _enrich_caps(session, caps)  # type: ignore[arg-type]
-    assert len(session.calls) == 7
+    assert len(session.calls) == 8
+    assert [c.ads_cost for c in out] == [Decimal("2.50"), 0, 0]
     assert [c.mlb_id for c in out] == ["MLB1", "MLB2", "MLB3"]
     assert all(c.manual_status == "normal" and c.full_available == 7 + 1 for c in out)
 

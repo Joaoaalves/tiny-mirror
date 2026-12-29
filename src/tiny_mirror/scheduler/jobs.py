@@ -139,6 +139,9 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
             "ml_visits_sync": CronTrigger.from_crontab(
                 settings.sync_ml_visits_cron, timezone="UTC"
             ),
+            "ml_ads_costs": CronTrigger.from_crontab(
+                settings.sync_ml_ads_costs_cron, timezone="UTC"
+            ),
             "ml_account_health": CronTrigger.from_crontab(
                 settings.sync_ml_account_health_cron, timezone="UTC"
             ),
@@ -277,6 +280,9 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
         await ml_visits_sync_job(
             http_client, app.state.ml_token_service, settings.sync_ml_visits_window_days
         )
+
+    async def _ml_ads_costs() -> None:
+        await ml_ads_costs_job(app.state.ml_ads_service)
 
     async def _ml_account_health() -> None:
         await ml_account_health_job(http_client, app.state.ml_token_service)
@@ -465,6 +471,12 @@ def setup_scheduler(app: FastAPI) -> AsyncIOScheduler:
         _ml_visits_sync,
         trigger=triggers["ml_visits_sync"],
         id="ml_visits_sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _ml_ads_costs,
+        trigger=triggers["ml_ads_costs"],
+        id="ml_ads_costs",
         replace_existing=True,
     )
     scheduler.add_job(
@@ -1225,6 +1237,17 @@ async def ml_visits_sync_job(http_client: Any, ml_token_service: Any, days: int)
     await MLVisitsSyncService(token_service=ml_token_service, http_client=http_client).sync(
         days=days
     )
+
+
+async def ml_ads_costs_job(ml_ads_service: Any) -> None:
+    """Refresh what each listing spent on ads. Read-only on ML."""
+    if ml_ads_service is None:
+        logger.debug("ML ads costs skipped: ML credentials not configured")
+        return
+
+    from tiny_mirror.services.ads_cost_service import sync_ads_costs
+
+    await sync_ads_costs(ml_ads_service)
 
 
 async def ml_account_health_job(http_client: Any, ml_token_service: Any) -> None:

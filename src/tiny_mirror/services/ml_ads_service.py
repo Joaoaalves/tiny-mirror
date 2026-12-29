@@ -18,7 +18,9 @@ most 90 days back and refreshes figures at 10:00 GMT-3.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -40,6 +42,7 @@ class MLAdsUpstreamError(TinyMirrorException):
 
 # ML caps metrics lookback at 90 days.
 MAX_WINDOW_DAYS = 90
+_ADS_PAGE = 50
 
 # Everything the panel shows, minus the campaign-detail-only extras
 # (impression_share & friends), which upstream rejects on list routes.
@@ -232,6 +235,35 @@ class MLAdsService:
             date_from,
             date_to,
         )
+
+    async def listing_costs(self, date_from: date, date_to: date) -> dict[str, Decimal]:
+        """What each listing spent on ads in the window. Listings that spent nothing are
+        left out; an incomplete read raises, so it is never taken for "no ads"."""
+        advertiser_id = await self.get_advertiser_id()
+        ads: list[dict[str, Any]] = []
+        total = None
+        while total is None or len(ads) < total:
+            data = await self._get(
+                f"{self.BASE_URL}/{self.SITE_ID}/advertisers/{advertiser_id}"
+                "/product_ads/ads/search",
+                {
+                    "limit": _ADS_PAGE,
+                    "offset": len(ads),
+                    "date_from": date_from.isoformat(),
+                    "date_to": date_to.isoformat(),
+                    "metrics": "cost",
+                },
+                op="ads_search",
+            )
+            page = data.get("results") or []
+            total = int(data["paging"]["total"])
+            ads += page
+            if not page and len(ads) < total:
+                raise MLAdsUpstreamError(f"ML Ads returned {len(ads)} of {total} ads")
+        costs: dict[str, Decimal] = defaultdict(Decimal)
+        for ad in ads:
+            costs[ad["item_id"]] += Decimal(str(ad["metrics"]["cost"] or 0))
+        return {mlb_id: cost for mlb_id, cost in costs.items() if cost > 0}
 
     async def daily_summary(self, date_from: date, date_to: date) -> dict[str, Any]:
         """Account-wide series, one row per day (all campaigns combined)."""

@@ -407,6 +407,27 @@ async def sync_ml_orders(
     return {"message": f"ML orders backfill triggered (days={body.days})", "days": body.days}
 
 
+@router.post("/ml-ads-costs", status_code=status.HTTP_202_ACCEPTED)
+async def sync_ml_ads_costs(
+    request: Request,
+    background: BackgroundTasks,
+    redis_client: redis.Redis = Depends(get_redis_client),
+) -> dict[str, str]:
+    """Refresh ``ml_listing_ads_costs`` now. Read-only on ML. Runs in background."""
+    await _acquire_sync_lock(redis_client, "ml_ads_costs")
+    ads_service = getattr(request.app.state, "ml_ads_service", None)
+    if ads_service is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ML credentials not configured",
+        )
+
+    from tiny_mirror.services.ads_cost_service import sync_ads_costs
+
+    background.add_task(sync_ads_costs, ads_service)
+    return {"message": "ML ads costs refresh triggered"}
+
+
 class MlVisitsSyncRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

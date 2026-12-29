@@ -148,6 +148,7 @@ def calc_cap_from_active_promo(
     commission_pct: Any = None,
     freight_bands: list[dict[str, Any]] | None = None,
     commission_bands: list[dict[str, Any]] | None = None,
+    ads_cost: Decimal = Decimal(0),
 ) -> CapCalculation:
     """Anchor cap + floor to live STARTED promos on this MLB.
 
@@ -180,6 +181,7 @@ def calc_cap_from_active_promo(
                 commission_pct=commission_pct,
                 freight_bands=freight_bands,
                 commission_bands=commission_bands,
+                ads_cost=ads_cost,
             )
             margin_at_floor = realised.margin_pct
         except PricingDataError:
@@ -216,6 +218,7 @@ def calc_cap_for_snapshot(
     commission_pct: Any = None,
     freight_bands: list[dict[str, Any]] | None = None,
     commission_bands: list[dict[str, Any]] | None = None,
+    ads_cost: Decimal = Decimal(0),
     min_margin_pct: Decimal = MIN_MARGIN_PCT,
 ) -> CapCalculation:
     """Fallback derivation for MLBs that have NO active STARTED promo.
@@ -273,6 +276,7 @@ def calc_cap_for_snapshot(
         commission_pct=commission_pct,
         freight_bands=freight_bands,
         commission_bands=commission_bands,
+        ads_cost=ads_cost,
     )
     if full_price_margin.margin_pct < min_margin_pct:
         return CapCalculation(
@@ -296,6 +300,7 @@ def calc_cap_for_snapshot(
             freight_bands=freight_bands,
             min_margin_pct=min_margin_pct,
             commission_bands=commission_bands,
+            ads_cost=ads_cost,
         )
     except PricingDataError as exc:
         return CapCalculation(
@@ -325,6 +330,7 @@ def calc_cap_for_snapshot(
         commission_pct=commission_pct,
         freight_bands=freight_bands,
         commission_bands=commission_bands,
+        ads_cost=ads_cost,
     )
 
     if cap < base_cap:
@@ -452,6 +458,7 @@ async def recompute_all_caps(
         MLListingORM,
         ProductORM,
     )
+    from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
     from tiny_mirror.services.pricing_service import apply_flex_calibration
     from tiny_mirror.services.promo_margin_service import load_margin_rules
 
@@ -490,6 +497,7 @@ async def recompute_all_caps(
     for synth in synths:
         by_sku.setdefault(synth.sku, []).append(synth)
 
+    ads = await ads_cost_per_sale(session)
     rules = await load_margin_rules(session)
     status_by_sku = {
         row.sku: row.manual_status
@@ -554,6 +562,7 @@ async def recompute_all_caps(
                     commission_pct=eff_comm,
                     freight_bands=eff_bands,
                     commission_bands=eff_comm_bands,
+                    ads_cost=ads.get(snap.mlb_id, Decimal(0)),
                 )
                 if baseline is not None
                 else calc_cap_for_snapshot(
@@ -561,6 +570,7 @@ async def recompute_all_caps(
                     commission_pct=eff_comm,
                     freight_bands=eff_bands,
                     commission_bands=eff_comm_bands,
+                    ads_cost=ads.get(snap.mlb_id, Decimal(0)),
                     min_margin_pct=MIN_MARGIN_PCT if minimum is None else minimum,
                 )
             )

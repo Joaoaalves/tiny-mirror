@@ -2201,6 +2201,20 @@ class MLPromoMarginRulesORM(Base):
     )
 
 
+class MLListingAdsCostORM(Base):
+    """What a listing spent on ads in the window. Rewritten as a whole on every sync."""
+
+    __tablename__ = "ml_listing_ads_costs"
+
+    mlb_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    cost: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    date_from: Mapped[date] = mapped_column(Date, nullable=False)
+    date_to: Mapped[date] = mapped_column(Date, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class MLPromoSuggestionDismissalORM(Base):
     """A suggestion the user chose not to follow. It stays hidden for a while."""
 
