@@ -32,7 +32,7 @@ from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
     MLPromoDecisionRepository,
     MLPromoResubscribeRepository,
 )
-from tiny_mirror.services.ml_promotion_service import MLPromotionService
+from tiny_mirror.services.ml_promotion_service import MLPromotionService, is_ml_accepted
 
 logger = structlog.get_logger(__name__)
 
@@ -214,7 +214,7 @@ class ResubscribeService:
                 promotion_type=job.promo_type,
             )
         sc = enter.get("status_code")
-        if sc is not None and sc >= 400:
+        if not is_ml_accepted(sc):
             outcome = await self._retry_later(
                 session,
                 repo,

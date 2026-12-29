@@ -52,6 +52,7 @@ from tiny_mirror.services.ml_promotion_service import (
     MLPromotionService,
     _parse_iso_dt,
     _to_dec,
+    is_ml_accepted,
 )
 from tiny_mirror.services.promo_learning_service import load_samples, recommend
 from tiny_mirror.services.promotion_mirror_service import PromotionMirrorService
@@ -3008,6 +3009,15 @@ class EnrollCampaignItemIn(BaseModel):
     source: str | None = None  # 'single' | 'bulk'
 
 
+def _ml_error_status(status_code: int | None) -> int:
+    return status_code if status_code is not None and 400 <= status_code < 600 else 502
+
+
+def _ml_reason(response: Any) -> str:
+    message = response.get("message") if isinstance(response, dict) else response
+    return str(message or "sem detalhe")[:200]
+
+
 @router.post("/create-price-discount")
 async def create_price_discount_direct(
     body: CreatePriceDiscountIn,
@@ -3062,14 +3072,14 @@ async def create_price_discount_direct(
         finish_date=body.finish_date,
     )
     sc = result.get("status_code")
-    if sc is not None and sc >= 400:
+    if not is_ml_accepted(sc):
         _done(
             "ml_rejected",
             level="warning",
             ml_status_code=sc,
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
-        raise HTTPException(status_code=sc if sc < 600 else 502, detail=result.get("response"))
+        raise HTTPException(status_code=_ml_error_status(sc), detail=result.get("response"))
 
     # Log para auditoria e futura automação
     sku = cap.sku if cap else body.mlb_id
@@ -3222,6 +3232,9 @@ async def _run_campaign_migration(
     items: list[tuple[str, float]],
     service: MLPromotionService,
     target_type: str = "SELLER_CAMPAIGN",
+    *,
+    source: str | None = None,
+    decided_by: str | None = None,
 ) -> None:
     """Inscreve os anúncios candidatos na campanha destino — DIRETO e CONCORRENTE
     (sem fila throttled). Cada inscrição é um POST /seller-promotions/items/{MLB}.
@@ -3246,7 +3259,7 @@ async def _run_campaign_migration(
                         promotion_type=target_type,
                     )
                     sc = r.get("status_code")
-                    ok = sc is None or int(sc) < 400
+                    ok = is_ml_accepted(sc)
                     if ok:
                         detail = None
                     else:
@@ -3282,6 +3295,20 @@ async def _run_campaign_migration(
                                 "WHERE mlb_id=:m AND promotion_id=:t"
                             ),
                             {"price": price, "m": mlb_id, "t": target},
+                        )
+                        sku = await s.scalar(
+                            text("SELECT sku FROM ml_listings WHERE mlb_id=:m"), {"m": mlb_id}
+                        )
+                        await MLPromoActionRepository(s).log(
+                            sku=sku or mlb_id,
+                            mlb_id=mlb_id,
+                            action="migrate_campaign",
+                            promo_type=target_type,
+                            promo_id=target,
+                            price_after=Decimal(str(price)),
+                            reason=f"migrado da campanha {source} para {target}",
+                            ml_response={"status_code": sc, "op_id": op_id},
+                            decided_by=decided_by,
                         )
                         await s.commit()
                 except Exception as exc:  # falha no espelho não invalida o enroll no ML
@@ -3493,7 +3520,15 @@ async def migrate_campaign(
     )
     await redis.expire(key, 7200)
     task = asyncio.create_task(
-        _run_campaign_migration(op_id, body.target_promotion_id, to_migrate, service, target_type)
+        _run_campaign_migration(
+            op_id,
+            body.target_promotion_id,
+            to_migrate,
+            service,
+            target_type,
+            source=body.source_promotion_id,
+            decided_by=body.decided_by,
+        )
     )
     _migration_tasks.add(task)
     task.add_done_callback(_migration_tasks.discard)
@@ -3621,14 +3656,14 @@ async def enroll_campaign_item(
         promotion_type=body.promotion_type,
     )
     sc = result.get("status_code")
-    if sc is not None and sc >= 400:
+    if not is_ml_accepted(sc):
         _done(
             "ml_rejected",
             level="warning",
             ml_status_code=sc,
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
-        raise HTTPException(status_code=sc if sc < 600 else 502, detail=result.get("response"))
+        raise HTTPException(status_code=_ml_error_status(sc), detail=result.get("response"))
 
     ctx = await _build_decision_context(
         session,
@@ -3644,6 +3679,7 @@ async def enroll_campaign_item(
         mlb_id=body.mlb_id,
         action="enroll_campaign_item",
         promo_type=body.promotion_type,
+        promo_id=body.promotion_id,
         price_after=body.deal_price,
         reason=f"inscrição na campanha {body.promotion_id} pelo operador",
         ml_response=result,
@@ -3754,9 +3790,7 @@ async def enroll_offer_generic(
         raise HTTPException(status_code=422, detail=result.get("response"))
     if status != "ok":
         _done("ml_rejected", level="warning", ml_status_code=sc)
-        raise HTTPException(
-            status_code=sc if sc and sc < 600 else 502, detail=result.get("response")
-        )
+        raise HTTPException(status_code=_ml_error_status(sc), detail=result.get("response"))
 
     # Snapshot de features (estoque/catálogo/vendas/margem) → vira exemplo de
     # treino do recomendador. Best-effort.
@@ -3773,6 +3807,7 @@ async def enroll_offer_generic(
         mlb_id=body.mlb_id,
         action="enroll_offer",
         promo_type=pt,
+        promo_id=body.promo_id,
         price_after=body.deal_price,
         reason=f"entrou na promoção {pt} ({body.promo_id or 'sem id'}) pelo operador",
         ml_response=result,
@@ -3932,7 +3967,7 @@ async def reprice_listing(
     exit_result = await service.exit_promotion(mlb_id=body.mlb_id)
     exit_sc = exit_result.get("status_code")
     # Toleramos 404 (não estava em promo) e 200/204 como sucesso.
-    if exit_sc is not None and exit_sc >= 400 and exit_sc != 404:
+    if not is_ml_accepted(exit_sc) and exit_sc != 404:
         _done(
             "ml_rejected",
             level="warning",
@@ -3941,7 +3976,7 @@ async def reprice_listing(
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
         raise HTTPException(
-            status_code=exit_sc if exit_sc < 600 else 502,
+            status_code=_ml_error_status(exit_sc),
             detail={"step": "exit", "response": exit_result.get("response")},
         )
 
@@ -3949,7 +3984,7 @@ async def reprice_listing(
         mlb_id=body.mlb_id, deal_price=float(body.new_price)
     )
     enter_sc = enter_result.get("status_code")
-    if enter_sc is not None and enter_sc >= 400:
+    if not is_ml_accepted(enter_sc):
         _done(
             "ml_rejected",
             level="warning",
@@ -3959,7 +3994,7 @@ async def reprice_listing(
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
         raise HTTPException(
-            status_code=enter_sc if enter_sc < 600 else 502,
+            status_code=_ml_error_status(enter_sc),
             detail={"step": "enter", "exit_ok": True, "response": enter_result.get("response")},
         )
 
@@ -4059,7 +4094,7 @@ async def exit_promotion_endpoint(
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
         raise HTTPException(
-            status_code=sc if sc and sc < 600 else 502,
+            status_code=_ml_error_status(sc),
             detail={"step": "exit", "response": resp},
         )
 
@@ -4137,6 +4172,7 @@ async def exit_promotion_endpoint(
         mlb_id=body.mlb_id,
         action="exit_promotion",
         promo_type=body.promo_type or "PRICE_DISCOUNT",
+        promo_id=body.promo_id,
         reason="saiu da promoção (preço volta ao cheio)",
         ml_response={"exit": result},
         dry_run=False,
@@ -4237,7 +4273,7 @@ async def activate_smart_endpoint(
             elapsed_ms=round((time.monotonic() - started) * 1000),
         )
         raise HTTPException(
-            status_code=sc if (sc is not None and sc < 600) else 502,
+            status_code=_ml_error_status(sc),
             detail={
                 "step": "enroll",
                 "response": result.get("response"),
@@ -4251,6 +4287,7 @@ async def activate_smart_endpoint(
         mlb_id=body.mlb_id,
         action="enroll_offer",
         promo_type=pt,
+        promo_id=body.promo_id,
         reason=f"ativou campanha de co-participação {pt} (preço definido pelo ML)",
         ml_response={"enroll": result},
         dry_run=False,
@@ -4400,7 +4437,7 @@ async def modify_promotion_endpoint(
                 promotion_type=promo_type,
             )
             sc = result.get("status_code")
-        if sc is not None and sc >= 400:
+        if not is_ml_accepted(sc):
             _done(
                 "ml_rejected",
                 level="warning",
@@ -4409,7 +4446,7 @@ async def modify_promotion_endpoint(
                 elapsed_ms=round((time.monotonic() - started) * 1000),
             )
             raise HTTPException(
-                status_code=sc if sc < 600 else 502,
+                status_code=_ml_error_status(sc),
                 detail={"step": "modify", "response": result.get("response")},
             )
         # Confirma que o ML assentou no NOVO preço (best-effort — o espelho é
@@ -4428,7 +4465,7 @@ async def modify_promotion_endpoint(
             mlb_id=body.mlb_id, promotion_type=promo_type, promotion_id=body.promo_id
         )
         exit_sc = exit_result.get("status_code")
-        if exit_sc is not None and exit_sc >= 400 and exit_sc != 404:
+        if not is_ml_accepted(exit_sc) and exit_sc != 404:
             _done(
                 "ml_rejected",
                 level="warning",
@@ -4437,7 +4474,7 @@ async def modify_promotion_endpoint(
                 elapsed_ms=round((time.monotonic() - started) * 1000),
             )
             raise HTTPException(
-                status_code=exit_sc if exit_sc < 600 else 502,
+                status_code=_ml_error_status(exit_sc),
                 detail={"step": "exit", "response": exit_result.get("response")},
             )
         # ESPERA o exit ASSENTAR e o item ser RE-SUGERIDO como candidate antes de
@@ -4463,7 +4500,7 @@ async def modify_promotion_endpoint(
                 promotion_type=promo_type,
             )
         enter_sc = enter_result.get("status_code")
-        if enter_sc is not None and enter_sc >= 400:
+        if not is_ml_accepted(enter_sc):
             # RISCO da abordagem sair+reentrar: o DELETE deu certo (o anúncio
             # JÁ voltou ao preço cheio) mas a reinscrição falhou. Para campanhas
             # geridas pelo ML, depois do exit o item pode levar um tempo até ser
@@ -4482,12 +4519,9 @@ async def modify_promotion_endpoint(
                 ml_status_code=enter_sc,
                 new_price=_fnum(body.new_price),
             )
-            # Campanha (DEAL/SELLER_CAMPAIGN) subindo: o atraso de re-sugestão do
-            # ML é esperado. Em vez de deixar o anúncio a preço cheio, enfileira
-            # a re-inscrição — o poller reentra assim que a oferta reaparecer.
-            can_queue = (
-                is_raise and body.promo_id is not None and promo_type_u in (EDITABLE_INPLACE_TYPES)
-            )
+            # O anúncio já está a preço cheio: em vez de deixá-lo assim, enfileira a
+            # re-inscrição — o poller reentra assim que a oferta reaparecer.
+            can_queue = promo_type_u == "PRICE_DISCOUNT" or body.promo_id is not None
             if can_queue:
                 now = datetime.now(UTC)
                 deadline = now + timedelta(hours=settings.ml_promo_resubscribe_deadline_hours)
@@ -4547,7 +4581,8 @@ async def modify_promotion_endpoint(
                     "message": (
                         "Saiu da promoção, mas o Mercado Livre ainda não re-sugeriu a "
                         "oferta com o novo preço. A re-inscrição foi agendada e vai "
-                        "entrar automaticamente assim que a promoção reaparecer."
+                        "entrar automaticamente assim que a promoção reaparecer. "
+                        f"Resposta do ML: {_ml_reason(enter_result.get('response'))}"
                     ),
                 }
             _done(
@@ -4559,7 +4594,7 @@ async def modify_promotion_endpoint(
                 elapsed_ms=round((time.monotonic() - started) * 1000),
             )
             raise HTTPException(
-                status_code=enter_sc if enter_sc < 600 else 502,
+                status_code=_ml_error_status(enter_sc),
                 detail={
                     "step": "reenter",
                     "exit_ok": True,
@@ -4587,6 +4622,8 @@ async def modify_promotion_endpoint(
         mlb_id=body.mlb_id,
         action=action,
         promo_type=promo_type,
+        promo_id=body.promo_id,
+        price_before=body.current_price,
         price_after=body.new_price,
         reason=reason,
         ml_response=ml_response,
