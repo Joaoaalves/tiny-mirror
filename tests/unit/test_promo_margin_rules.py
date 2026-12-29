@@ -46,7 +46,7 @@ def _configure(
     margin = PromoMargin(Decimal("49.9"), Decimal("1"), Decimal(pct)) if pct else None
     monkeypatch.setattr(module, "load_margin_rules", AsyncMock(return_value=rules))
     monkeypatch.setattr(module, "promo_margin", AsyncMock(return_value=margin))
-    return MagicMock(scalar=AsyncMock(return_value=status))
+    return MagicMock(scalar=AsyncMock(return_value=status), get=AsyncMock(return_value=None))
 
 
 @pytest.mark.asyncio

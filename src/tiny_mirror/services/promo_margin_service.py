@@ -15,6 +15,7 @@ from tiny_mirror.infrastructure.orm.models import (
     MLCostsSnapshotORM,
     MLFlexFeeCalibrationORM,
     MLListingORM,
+    MLPromoListingLimitsORM,
     MLPromoMarginRulesORM,
 )
 from tiny_mirror.services.ads_cost_service import ads_cost_per_sale
@@ -26,6 +27,16 @@ BURN_OFF_STATUS = "queima"
 
 
 @dataclass(frozen=True)
+class Limits:
+    """How deep the discount goes, how deep it may go, and what must be left of the sale."""
+
+    discount_pct: Decimal
+    max_discount_pct: Decimal
+    min_margin_pct: Decimal
+    is_own: bool = False
+
+
+@dataclass(frozen=True)
 class MarginRules:
     min_margin_pct: Decimal | None = None
     burn_off_min_margin_pct: Decimal | None = None
@@ -34,11 +45,34 @@ class MarginRules:
     idle_days: int = 30
     burn_off_enabled: bool = True
     min_stock: int = 3
+    discount_pct: Decimal | None = None
+    max_discount_pct: Decimal | None = None
+    burn_off_discount_pct: Decimal | None = None
+    burn_off_max_discount_pct: Decimal | None = None
+
+    @property
+    def are_complete(self) -> bool:
+        return None not in (self.min_margin_pct, self.discount_pct, self.max_discount_pct)
+
+    def limits_for(self, *, is_burn_off: bool) -> Limits | None:
+        """``None`` until the user sets the discount and the margin."""
+        minimum = self.minimum_for(BURN_OFF_STATUS if is_burn_off else None)
+        discount, deepest = self.discount_pct, self.max_discount_pct
+        if is_burn_off:
+            discount = _first(self.burn_off_discount_pct, discount)
+            deepest = _first(self.burn_off_max_discount_pct, deepest)
+        if minimum is None or discount is None or deepest is None:
+            return None
+        return Limits(discount, max(discount, deepest), minimum)
 
     def minimum_for(self, manual_status: str | None) -> Decimal | None:
         if manual_status == BURN_OFF_STATUS and self.burn_off_min_margin_pct is not None:
             return self.burn_off_min_margin_pct
         return self.min_margin_pct
+
+
+def _first(*values: Decimal | None) -> Decimal | None:
+    return next((v for v in values if v is not None), None)
 
 
 @dataclass(frozen=True)
@@ -188,7 +222,8 @@ async def ensure_min_margin(
         ),
         {"mlb_id": mlb_id},
     )
-    minimum = rules.minimum_for(manual_status)
+    own = await session.get(MLPromoListingLimitsORM, mlb_id)
+    minimum = own.min_margin_pct if own else rules.minimum_for(manual_status)
     if minimum is None:
         return
     margin = await promo_margin(
@@ -201,7 +236,7 @@ async def ensure_min_margin(
         minimum_pct=minimum,
         margin_pct=margin.pct if margin else None,
         price=margin.price if margin else price,
-        is_burn_off=manual_status == BURN_OFF_STATUS,
+        is_burn_off=own is None and manual_status == BURN_OFF_STATUS,
     )
     logger.info("promo.margin_refused", details=error.details)
     raise error

@@ -51,6 +51,7 @@ class Offer:
     min_price: Decimal | None = None
     max_price: Decimal | None = None
     starts_at: datetime | None = None
+    ends_at: datetime | None = None
 
     def price_reaching(self, target: Decimal) -> Decimal | None:
         """The highest price of this offer that is not above ``target``."""
@@ -71,6 +72,7 @@ class ActivePromo:
     price: Decimal
     rebate: Decimal = Decimal(0)
     ends_at: datetime | None = None
+    starts_at: datetime | None = None
 
 
 @dataclass(frozen=True)

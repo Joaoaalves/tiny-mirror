@@ -30,6 +30,10 @@ class MarginRulesOut(BaseModel):
     idle_days: int = 30
     burn_off_enabled: bool = True
     min_stock: int = 3
+    discount_pct: Decimal | None = None
+    max_discount_pct: Decimal | None = None
+    burn_off_discount_pct: Decimal | None = None
+    burn_off_max_discount_pct: Decimal | None = None
     created_by: str | None = None
     created_at: datetime | None = None
 
@@ -47,6 +51,10 @@ class PromoRulesIn(BaseModel):
     idle_days: int = Field(default=30, ge=1, le=365)
     burn_off_enabled: bool = True
     min_stock: int = Field(default=3, ge=0, le=100_000)
+    discount_pct: Decimal | None = Field(default=None, ge=5, le=80, decimal_places=2)
+    max_discount_pct: Decimal | None = Field(default=None, ge=5, le=80, decimal_places=2)
+    burn_off_discount_pct: Decimal | None = Field(default=None, ge=5, le=80, decimal_places=2)
+    burn_off_max_discount_pct: Decimal | None = Field(default=None, ge=5, le=80, decimal_places=2)
 
     @model_validator(mode="after")
     def burn_off_is_not_stricter(self) -> PromoRulesIn:
@@ -56,6 +64,16 @@ class PromoRulesIn(BaseModel):
             raise ValueError("defina a margem mínima antes da margem de queima")
         if self.burn_off_min_margin_pct > self.min_margin_pct:
             raise ValueError("a margem de queima não pode ser maior que a margem mínima")
+        return self
+
+    @model_validator(mode="after")
+    def discounts_do_not_pass_their_maximum(self) -> PromoRulesIn:
+        pairs = (
+            (self.discount_pct, self.max_discount_pct),
+            (self.burn_off_discount_pct, self.burn_off_max_discount_pct),
+        )
+        if any(d is not None and m is not None and d > m for d, m in pairs):
+            raise ValueError("o desconto não pode ser maior que o máximo")
         return self
 
     def to_rules(self) -> MarginRules:
