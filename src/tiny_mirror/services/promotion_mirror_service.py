@@ -16,20 +16,23 @@ nossas próprias ações de escrita.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, case, delete, func, not_, or_, text, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tiny_mirror.infrastructure.orm.models import MLPromotionORM
+from tiny_mirror.infrastructure.orm.models import MLListingORM, MLPromotionORM
 from tiny_mirror.services.ml_promotion_service import MLPromotionService, _parse_iso_dt, _to_dec
 
 logger = structlog.get_logger(__name__)
 
 FINISHED = "finished"
+# ML gives the individual discount no id, so its type is the mirror key.
+INDIVIDUAL_DISCOUNT = "PRICE_DISCOUNT"
 _ENROLLED_STATUSES = ("started", "pending")
 # ML takes minutes to show an enrollment. Past this, what it answers wins over our mark.
 _ENROLLMENT_LAG = timedelta(days=2)
@@ -68,6 +71,51 @@ def promo_to_row(mlb_id: str, sku: str | None, p: dict[str, Any]) -> dict[str, A
         "stock": p.get("stock") if isinstance(p.get("stock"), dict) else None,
         "raw": p,
     }
+
+
+async def mark_individual_discount_started(
+    session: AsyncSession,
+    *,
+    mlb_id: str,
+    sku: str | None,
+    price: Decimal,
+    start_date: datetime | None = None,
+    finish_date: datetime | None = None,
+) -> None:
+    """Show a discount ML just accepted without waiting for the next sync. Does not commit."""
+    fresh = {
+        "status": "started",
+        "price": price,
+        "enrolled_at": func.now(),
+        "last_seen_at": func.now(),
+        "updated_at": func.now(),
+        **({"start_date": start_date} if start_date else {}),
+        **({"finish_date": finish_date} if finish_date else {}),
+    }
+    list_price = select(MLListingORM.price).where(MLListingORM.mlb_id == mlb_id).scalar_subquery()
+    await session.execute(
+        pg_insert(MLPromotionORM)
+        .values(
+            mlb_id=mlb_id,
+            sku=sku,
+            promo_key=INDIVIDUAL_DISCOUNT,
+            promotion_type=INDIVIDUAL_DISCOUNT,
+            original_price=list_price,
+            raw={"type": INDIVIDUAL_DISCOUNT},
+            **fresh,
+        )
+        .on_conflict_do_update(index_elements=["mlb_id", "promo_key"], set_=fresh)
+    )
+
+
+async def mark_exited(session: AsyncSession, *, mlb_id: str, promo_key: str) -> None:
+    """Take a promotion ML just removed out of the active list. Does not commit."""
+    await session.execute(
+        update(MLPromotionORM)
+        .where(MLPromotionORM.mlb_id == mlb_id, MLPromotionORM.promo_key == promo_key)
+        .values(status="candidate", enrolled_at=None, updated_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
 
 
 class PromotionMirrorService:
