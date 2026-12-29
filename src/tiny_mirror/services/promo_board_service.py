@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from tiny_mirror.services.ml_promotion_service import PRICE_EDITABLE_TYPES
 from tiny_mirror.services.promo_margin_service import Limits, MarginRules
@@ -28,6 +29,7 @@ from tiny_mirror.services.promo_suggestion_service import (
 # ML only takes a promotion that is at least 5% below the full price.
 _MAX_PROMO_SHARE = Decimal("0.95")
 _CENT = Decimal("0.01")
+_BRT = ZoneInfo("America/Sao_Paulo")
 _LOSING = ("competing", "losing")
 
 
@@ -245,9 +247,17 @@ def _identify(promo: Offer | ActivePromo) -> dict[str, Any]:
         "type": promo.promo_type,
         "id": promo.promo_id,
         "name": promo.name,
-        "starts_at": promo.starts_at if isinstance(promo, Offer) else None,
-        "ends_at": promo.ends_at if isinstance(promo, ActivePromo) else None,
+        "starts_at": _real_time(promo.promo_type, promo.starts_at),
+        "ends_at": _real_time(promo.promo_type, promo.ends_at),
     }
+
+
+def _real_time(promo_type: str, at: datetime | None) -> datetime | None:
+    """ML sends the seller's own campaigns in Brasília time without saying so; the mirror
+    keeps that clock time as UTC."""
+    if at is None or promo_type != "SELLER_CAMPAIGN":
+        return at
+    return at.replace(tzinfo=_BRT)
 
 
 def _serialize_promo(listing: Listing, promo: Offer | ActivePromo) -> dict[str, Any]:

@@ -212,16 +212,27 @@ def test_serialized_row_has_every_promotion_once() -> None:
     chosen, other = _offer(72, 3), _offer(90)
     own = _offer(95, promo_type="PRICE_DISCOUNT", promo_id=None)
     listing = _listing(active=(_active(80),))
-    scheduled = {"MLB1": [_offer(78, starts_at=NOW + timedelta(days=3))]}
+    dates = {"starts_at": NOW + timedelta(days=3), "ends_at": NOW + timedelta(days=9)}
+    scheduled = {"MLB1": [_offer(78, **dates)]}
     body = serialize_row(_row(listing, chosen, other, own, scheduled=scheduled))
     assert [p["line"]["price"] for p in body["active"]] == [Decimal(80)]
     assert body["proposal"]["promo"]["id"] == "P-72"
     assert [o["promo"]["id"] for o in body["offers"]] == ["P-90"]
     assert [s["promo"]["id"] for s in body["scheduled"]] == ["P-78"]
+    assert {k: body["scheduled"][0]["promo"][k] for k in dates} == dates
     line = body["proposal"]["line"]
     spent = sum(line[k] for k in ("cost", "freight", "commission", "tax", "ads"))
     assert line["margin"] == line["price"] + line["rebate"] - spent
     assert line["discount_pct"] == 28
+
+
+def test_own_campaign_starts_at_midnight_in_brasilia() -> None:
+    start = datetime(2027, 1, 1, tzinfo=UTC)
+    own = _offer(90, promo_type="SELLER_CAMPAIGN", starts_at=start)
+    deal = _offer(92, promo_type="DEAL", starts_at=start)
+    offers = serialize_row(_row(_listing(), scheduled={"MLB1": [own, deal]}))["scheduled"]
+    assert offers[0]["promo"]["starts_at"].isoformat() == "2027-01-01T00:00:00-03:00"
+    assert offers[1]["promo"]["starts_at"] == start
 
 
 @pytest.mark.parametrize(("discount", "deepest"), [("36", "35"), ("4", "35"), ("30", "81")])

@@ -46,7 +46,7 @@ router = APIRouter(prefix="/listings")
 
 _SCHEDULED_SQL = text(
     """
-    SELECT mlb_id, promotion_type, promotion_id, name, price, start_date,
+    SELECT mlb_id, promotion_type, promotion_id, name, price, start_date, finish_date,
            COALESCE(original_price * meli_percentage / 100, 0) rebate
       FROM ml_promotions
      WHERE status = 'pending' AND price > 0 AND promotion_type <> 'BANK'
@@ -68,6 +68,7 @@ async def _scheduled(session: AsyncSession) -> dict[str, list[Offer]]:
                 r.price,
                 rebate=Decimal(r.rebate),
                 starts_at=r.start_date,
+                ends_at=r.finish_date,
             )
         )
     return out

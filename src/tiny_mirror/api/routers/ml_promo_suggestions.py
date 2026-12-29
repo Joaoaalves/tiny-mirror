@@ -75,7 +75,7 @@ _VISITS_SQL = text(
 )
 _ACTIVE_SQL = text(
     """
-    SELECT mlb_id, promotion_type, promotion_id, name, price, finish_date,
+    SELECT mlb_id, promotion_type, promotion_id, name, price, start_date, finish_date,
            COALESCE(original_price * meli_percentage / 100, 0) rebate
       FROM ml_promotions
      WHERE status = 'started' AND price > 0 AND promotion_type <> 'BANK'
@@ -110,6 +110,7 @@ async def load_listings(session: AsyncSession) -> list[tuple[Listing, list[Offer
                 r.price,
                 Decimal(r.rebate),
                 r.finish_date,
+                r.start_date,
             )
         )
     offers: dict[str, list[Offer]] = defaultdict(list)
@@ -195,6 +196,7 @@ def _offer(d: DecisionOut) -> Offer:
         min_price=d.min_price,
         max_price=d.max_price,
         starts_at=d.promo_start_date,
+        ends_at=d.promo_finish_date,
     )
 
 
