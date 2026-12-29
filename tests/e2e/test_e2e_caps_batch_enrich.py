@@ -27,7 +27,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tiny_mirror.api.routers.ml_promotions import (
     CapOut,
-    _effective_fees,
     _enrich_caps,
     _stock_by_skus,
     caps_summary,
@@ -38,6 +37,7 @@ from tiny_mirror.infrastructure.orm.models import MLListingORM, MLPromoCapORM
 from tiny_mirror.infrastructure.repositories.ml_promo_repository import (
     MLCostsSnapshotRepository,
 )
+from tiny_mirror.services.promo_margin_service import effective_fees
 
 pytestmark = pytest.mark.e2e
 
@@ -59,7 +59,7 @@ async def _legacy_enrich_cap(session: AsyncSession, cap: Any) -> CapOut:
         out.base_cost = snap.base_cost
         out.sheet_promo_price = snap.sheet_promo_price
 
-    eff_commission_pct, eff_freight_bands, eff_commission_bands = await _effective_fees(
+    eff_commission_pct, eff_freight_bands, eff_commission_bands = await effective_fees(
         session, cap.mlb_id, snap
     )
     out.commission_pct = eff_commission_pct

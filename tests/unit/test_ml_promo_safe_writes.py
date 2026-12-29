@@ -117,7 +117,7 @@ async def test_reprice_stops_when_ml_does_not_answer_the_exit() -> None:
     service = MagicMock()
     service.exit_promotion = AsyncMock(return_value={"status_code": None, "response": "timeout"})
     service.create_price_discount = AsyncMock()
-    session = MagicMock(get=AsyncMock(return_value=None))
+    session = MagicMock(get=AsyncMock(return_value=None), scalar=AsyncMock(return_value=None))
     with pytest.raises(HTTPException) as error:
         await router.reprice_listing(
             router.RepriceIn(mlb_id="MLB1", new_price=Decimal("10")), session, service
@@ -130,7 +130,9 @@ async def test_create_discount_unanswered_is_not_recorded_as_active() -> None:
     service = MagicMock()
     service.create_price_discount = AsyncMock(return_value={"status_code": None, "response": "?"})
     session = MagicMock(
-        get=AsyncMock(side_effect=[None, SimpleNamespace(status="active")]), execute=AsyncMock()
+        get=AsyncMock(side_effect=[None, SimpleNamespace(status="active")]),
+        scalar=AsyncMock(return_value=None),
+        execute=AsyncMock(),
     )
     with pytest.raises(HTTPException) as error:
         await router.create_price_discount_direct(

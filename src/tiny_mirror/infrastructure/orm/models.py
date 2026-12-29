@@ -2178,6 +2178,20 @@ class MLFlexFeeCalibrationORM(Base):
 # ---------------------------------------------------------------------------
 # ml_panel_promos — verdade do PAINEL do vendedor por (anúncio, campanha)
 # ---------------------------------------------------------------------------
+class MLPromoMarginRulesORM(Base):
+    """Minimum promotion margins. Append-only: the latest row is in force."""
+
+    __tablename__ = "ml_promo_margin_rules"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    min_margin_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    burn_off_min_margin_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class MLPanelPromoORM(Base):
     __tablename__ = "ml_panel_promos"
     __table_args__ = (
