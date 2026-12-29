@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tiny_mirror.api.dependencies import db_session
 from tiny_mirror.config import settings
 from tiny_mirror.database import AsyncSessionLocal
-from tiny_mirror.exceptions import MLPromotionsReadError
+from tiny_mirror.exceptions import MLPromotionsReadError, PromoMarginError
 from tiny_mirror.infrastructure.repositories.ml_listing_repository import (
     MLListingRepository,
 )
@@ -55,6 +55,11 @@ from tiny_mirror.services.ml_promotion_service import (
     is_ml_accepted,
 )
 from tiny_mirror.services.promo_learning_service import load_samples, recommend
+from tiny_mirror.services.promo_margin_service import (
+    effective_fees,
+    ensure_min_margin,
+    promo_margin,
+)
 from tiny_mirror.services.promotion_mirror_service import PromotionMirrorService
 
 logger = structlog.get_logger(__name__)
@@ -351,6 +356,7 @@ class DecisionOut(BaseModel):
 class DecisionDecideIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     decided_by: str | None = None
+    allow_below_margin: bool = False
     notes: str | None = None
     # Override do alvo digitado pelo operador antes de aprovar. Quando
     # presente, o servidor re-valida contra floor_price/cap_pct + meli
@@ -425,6 +431,8 @@ async def _build_decision_context(
     floor_price: float | None = None,
     promo_type: str | None = None,
     source: str | None = None,
+    promo_id: str | None = None,
+    allow_below_margin: bool = False,
 ) -> dict[str, Any]:
     """Snapshot RICO do contexto no momento da ação — alimenta o dataset de
     automação (contexto → decisão).
@@ -446,6 +454,7 @@ async def _build_decision_context(
         "mlb_id": mlb_id,
         "sku": sku,
         "promo_type": promo_type,
+        "below_margin_allowed": allow_below_margin,
         "source": source,  # 'single' | 'bulk' | etc. — como a ação foi disparada
         # preço
         "price_before": price_before,
@@ -553,20 +562,16 @@ async def _build_decision_context(
             ctx["base_cost"] = float(cost.base_cost)
         if cost and cost.commission_pct is not None:
             ctx["commission_pct"] = float(cost.commission_pct)
-        if cost and ref_price and cost.base_cost and cost.commission_pct:
-            p = float(ref_price)
-            commission = p * float(cost.commission_pct) / 100
-            freight = 0.0
-            if cost.freight_bands:
-                for band in cost.freight_bands:
-                    b_min = float(band.get("min", 0))
-                    b_max = band.get("max")
-                    if p >= b_min and (b_max is None or p <= float(b_max)):
-                        freight = float(band.get("cost", 0))
-                        break
-            net = p - float(cost.base_cost) - commission - freight
-            ctx["margin_value"] = round(net, 2)
-            ctx["margin_pct"] = round((net / p) * 100, 2) if p else None
+        margin = await promo_margin(
+            session,
+            mlb_id=mlb_id,
+            promo_type=promo_type or "PRICE_DISCOUNT",
+            promo_id=promo_id,
+            price=Decimal(str(ref_price)) if ref_price else None,
+        )
+        if margin is not None:
+            ctx["margin_value"] = float(margin.value)
+            ctx["margin_pct"] = float(margin.pct)
 
         # Desconto % vs preço de tabela
         lp = list_price or (float(cost.list_price) if cost and cost.list_price else None)
@@ -634,41 +639,6 @@ def _parse_vigencia(texto: str | None) -> tuple[datetime | None, datetime | None
     if end < start:
         end = end.replace(year=year + 1)
     return start, end
-
-
-async def _effective_fees(session: AsyncSession, mlb_id: str, snap: Any) -> tuple[Any, Any, Any]:
-    """Return ``(commission_pct, freight_bands, commission_bands)`` for margin
-    math, applying the per-MLB fee calibration when one exists.
-
-    Flex: freight becomes the price-banded schedule from ML's freight calculator
-    (fallback: flat 2-band quote) and commission_bands the nominal ML fee
-    schedule (price-banded, = Mercado Turbo). Fulfillment: ONLY freight is
-    overridden (banded schedule, when present) — commission and cost for FULL
-    stay from the snapshot, always. Unknown logistic_type or no calibration row
-    return the snapshot values unchanged. The rules live in
-    ``apply_flex_calibration``; this wrapper just loads the inputs.
-    """
-    from sqlalchemy import select
-
-    from tiny_mirror.infrastructure.orm.models import (
-        MLFlexFeeCalibrationORM,
-        MLListingORM,
-    )
-    from tiny_mirror.services.pricing_service import apply_flex_calibration
-
-    base_comm = snap.commission_pct if snap is not None else None
-    base_bands = snap.freight_bands if snap is not None else None
-
-    logistic_type = (
-        await session.execute(
-            select(MLListingORM.logistic_type).where(MLListingORM.mlb_id == mlb_id)
-        )
-    ).scalar_one_or_none()
-    if logistic_type is None:
-        return base_comm, base_bands, None
-
-    calib = await session.get(MLFlexFeeCalibrationORM, mlb_id)
-    return apply_flex_calibration(logistic_type, base_comm, base_bands, calib)
 
 
 _FULL_DEPOSIT_NAME = "Full Mercado Livre"
@@ -813,7 +783,7 @@ def _enrich_cap_from(data: _CapEnrichment, cap: Any) -> CapOut:
     # Flex listings: override the (wrong) spreadsheet commission + generic freight
     # bands with the per-MLB calibration. Fulfillment is unchanged. Roda mesmo sem
     # snapshot (snap=None) — a calibração Flex independe do custo da planilha.
-    # Same rules as ``_effective_fees`` (no listing/logistic_type → snapshot as-is).
+    # Same rules as ``effective_fees`` (no listing/logistic_type → snapshot as-is).
     base_comm = snap.commission_pct if snap is not None else None
     base_bands = snap.freight_bands if snap is not None else None
     eff_commission_pct, eff_freight_bands, eff_commission_bands = apply_flex_calibration(
@@ -1085,7 +1055,7 @@ async def _snapshot_out(row: Any, session: AsyncSession) -> CostSnapshotOut:
 
     out = CostSnapshotOut.model_validate(row)
     out.difal_pct = Decimal(str(settings.margin_difal_pct))
-    eff_comm, eff_bands, eff_comm_bands = await _effective_fees(session, row.mlb_id, row)
+    eff_comm, eff_bands, eff_comm_bands = await effective_fees(session, row.mlb_id, row)
     if eff_comm is not None:
         out.commission_pct = eff_comm
     if eff_bands is not None:
@@ -1461,7 +1431,7 @@ async def profitability(
             continue
         # Flex: pick up the calibrated freight + nominal commission schedule so
         # this endpoint's margin matches the caps board (and Mercado Turbo).
-        eff_comm, eff_bands, eff_comm_bands = await _effective_fees(session, snap.mlb_id, snap)
+        eff_comm, eff_bands, eff_comm_bands = await effective_fees(session, snap.mlb_id, snap)
         try:
             if price is not None:
                 effective_price = price
@@ -2648,6 +2618,16 @@ async def _apply_target_override(
     )
 
 
+def _decision_price(decision: Any, override: Decimal | None = None) -> Decimal | None:
+    """What the buyer pays. A coupon has no price of its own: it is a % off the list price."""
+    if override is None and decision.promo_type == "SELLER_COUPON_CAMPAIGN":
+        if not decision.list_price or decision.target_total_pct is None:
+            return None
+        price = decision.list_price * (1 - Decimal(decision.target_total_pct) / 100)
+        return Decimal(price).quantize(Decimal("0.01"))
+    return override if override is not None else decision.target_price
+
+
 @router.post("/decisions/{decision_id}/approve", response_model=DecisionOut)
 async def approve_decision(
     decision_id: int,
@@ -2688,6 +2668,14 @@ async def approve_decision(
             promo_type=pre.promo_type,
             promo_id=pre.promo_id,
         )
+        await ensure_min_margin(
+            session,
+            mlb_id=pre.mlb_id,
+            promo_type=pre.promo_type,
+            promo_id=pre.promo_id,
+            price=_decision_price(pre, body.target_price),
+            is_confirmed=body.allow_below_margin,
+        )
         ctx = await _build_decision_context(
             session,
             mlb_id=pre.mlb_id,
@@ -2695,6 +2683,9 @@ async def approve_decision(
             price_after=float(body.target_price or pre.target_price or 0) or None,
             list_price=float(pre.list_price or 0) or None,
             floor_price=float(pre.floor_price or 0) or None,
+            promo_type=pre.promo_type,
+            promo_id=pre.promo_id,
+            allow_below_margin=body.allow_below_margin,
         )
     logger.info(
         "promo_op.start",
@@ -2812,6 +2803,14 @@ async def retry_decision_ml(
         "retry_ml", mlb_id=row.mlb_id, sku=row.sku, promo_type=row.promo_type, promo_id=row.promo_id
     )
     logger.info("promo_op.start", target_price=_fnum(row.target_price))
+    await ensure_min_margin(
+        session,
+        mlb_id=row.mlb_id,
+        promo_type=row.promo_type,
+        promo_id=row.promo_id,
+        price=_decision_price(row),
+        is_confirmed=bool((row.decision_context or {}).get("below_margin_allowed")),
+    )
     try:
         apply_result = await service.apply_decision_to_ml(decision=row)
     except Exception as exc:  # pragma: no cover
@@ -2962,6 +2961,7 @@ class CreatePriceDiscountIn(BaseModel):
     mlb_id: str
     deal_price: Decimal = Field(gt=0)
     decided_by: str | None = None
+    allow_below_margin: bool = False
     # Como a ação foi disparada (ex.: 'single' | 'bulk') — capturado no contexto
     # de automação pra distinguir criação individual de criação em massa.
     source: str | None = None
@@ -3006,6 +3006,7 @@ class EnrollCampaignItemIn(BaseModel):
     promotion_type: str  # SELLER_CAMPAIGN | DEAL
     deal_price: Decimal = Field(gt=0)
     decided_by: str | None = None
+    allow_below_margin: bool = False
     source: str | None = None  # 'single' | 'bulk'
 
 
@@ -3065,6 +3066,13 @@ async def create_price_discount_direct(
                 "Promoção só pode ser criada em anúncio ativo — reative o anúncio primeiro."
             ),
         )
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type="PRICE_DISCOUNT",
+        price=body.deal_price,
+        is_confirmed=body.allow_below_margin,
+    )
     result = await service.create_price_discount(
         mlb_id=body.mlb_id,
         deal_price=float(body.deal_price),
@@ -3091,6 +3099,7 @@ async def create_price_discount_direct(
         floor_price=float(cap.margin_floor_price) if cap and cap.margin_floor_price else None,
         promo_type="PRICE_DISCOUNT",
         source=body.source or "single",
+        allow_below_margin=body.allow_below_margin,
     )
     action_repo = MLPromoActionRepository(session)
     await action_repo.log(
@@ -3328,6 +3337,7 @@ class MigrateCampaignIn(BaseModel):
     target_promotion_id: str
     dry_run: bool = True
     decided_by: str | None = None
+    allow_below_margin: bool = False
 
 
 @router.post("/promotions/migrate-campaign")
@@ -3470,6 +3480,20 @@ async def migrate_campaign(
 
     pairs = list(zip(missing, await asyncio.gather(*[_classify(m) for m in missing]), strict=False))
     to_migrate = [(m, r[1]) for m, r in pairs if r and r[0] == "ok"]
+    below_margin: list[str] = []
+    for mlb_id, price in to_migrate:
+        try:
+            await ensure_min_margin(
+                session,
+                mlb_id=mlb_id,
+                promo_type=target_type,
+                promo_id=target_id,
+                price=Decimal(str(price)),
+                is_confirmed=body.allow_below_margin,
+            )
+        except PromoMarginError:
+            below_margin.append(mlb_id)
+    to_migrate = [item for item in to_migrate if item[0] not in below_margin]
     no_range_n = sum(1 for _, r in pairs if r and r[0] == "no_range")
     out_of_range_n = sum(1 for _, r in pairs if r and r[0] == "out_of_range")
     unstable_n = sum(1 for _, r in pairs if r and r[0] == "unstable")
@@ -3484,6 +3508,7 @@ async def migrate_campaign(
             "no_range": no_range_n,
             "out_of_range": out_of_range_n,
             "unstable": unstable_n,
+            "below_margin": below_margin,
             "no_source_price": no_price,
             "skipped_linked": skipped_linked,
             "source_type": source_type,
@@ -3548,6 +3573,7 @@ async def migrate_campaign(
         "total": total,
         "done": already,
         "to_migrate": len(to_migrate),
+        "below_margin": below_margin,
     }
 
 
@@ -3649,6 +3675,14 @@ async def enroll_campaign_item(
             ),
         )
 
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type=body.promotion_type,
+        promo_id=body.promotion_id,
+        price=body.deal_price,
+        is_confirmed=body.allow_below_margin,
+    )
     result = await service.modify_promotion(
         mlb_id=body.mlb_id,
         deal_price=float(body.deal_price),
@@ -3673,6 +3707,8 @@ async def enroll_campaign_item(
         floor_price=float(cap.margin_floor_price) if cap and cap.margin_floor_price else None,
         promo_type=body.promotion_type,
         source=body.source or "bulk",
+        promo_id=body.promotion_id,
+        allow_below_margin=body.allow_below_margin,
     )
     await MLPromoActionRepository(session).log(
         sku=sku,
@@ -3716,6 +3752,7 @@ class EnrollOfferGenericIn(BaseModel):
     deal_price: Decimal = Field(gt=0)
     stock: int | None = None  # OBRIGATÓRIO p/ LIGHTNING (unidades reservadas)
     decided_by: str | None = None
+    allow_below_margin: bool = False
     source: str | None = None
 
 
@@ -3764,6 +3801,14 @@ async def enroll_offer_generic(
             ),
         )
 
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type=pt,
+        promo_id=body.promo_id,
+        price=body.deal_price,
+        is_confirmed=body.allow_below_margin,
+    )
     decision_kind = (
         "create_price_discount"
         if (pt == "PRICE_DISCOUNT" and not body.promo_id)
@@ -3801,6 +3846,8 @@ async def enroll_offer_generic(
         price_after=float(body.deal_price),
         promo_type=pt,
         source="promo_enter",
+        promo_id=body.promo_id,
+        allow_below_margin=body.allow_below_margin,
     )
     await MLPromoActionRepository(session).log(
         sku=sku,
@@ -3928,6 +3975,7 @@ class RepriceIn(BaseModel):
     mlb_id: str
     new_price: Decimal = Field(gt=0)
     decided_by: str | None = None
+    allow_below_margin: bool = False
 
 
 @router.post("/reprice")
@@ -3964,6 +4012,13 @@ async def reprice_listing(
         floor_price=_fnum(cap.margin_floor_price if cap else None),
     )
 
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type="PRICE_DISCOUNT",
+        price=body.new_price,
+        is_confirmed=body.allow_below_margin,
+    )
     exit_result = await service.exit_promotion(mlb_id=body.mlb_id)
     exit_sc = exit_result.get("status_code")
     # Toleramos 404 (não estava em promo) e 200/204 como sucesso.
@@ -4006,6 +4061,7 @@ async def reprice_listing(
         sku=sku,
         price_after=float(body.new_price),
         floor_price=float(cap.margin_floor_price) if cap and cap.margin_floor_price else None,
+        allow_below_margin=body.allow_below_margin,
     )
     action_repo = MLPromoActionRepository(session)
     await action_repo.log(
@@ -4205,6 +4261,7 @@ class EnrollOfferIn(BaseModel):
     promo_type: str = "SMART"
     promo_id: str | None = None
     decided_by: str | None = None
+    allow_below_margin: bool = False
 
 
 @router.post("/activate-smart")
@@ -4247,6 +4304,13 @@ async def activate_smart_endpoint(
                 ),
             },
         )
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type=pt,
+        promo_id=body.promo_id,
+        is_confirmed=body.allow_below_margin,
+    )
     result = await service.enroll_offer(
         mlb_id=body.mlb_id, promotion_type=pt, promotion_id=body.promo_id
     )
@@ -4280,7 +4344,14 @@ async def activate_smart_endpoint(
                 "sent_body": result.get("sent_body"),
             },
         )
-    ctx = await _build_decision_context(session, mlb_id=body.mlb_id, sku=sku, promo_type=pt)
+    ctx = await _build_decision_context(
+        session,
+        mlb_id=body.mlb_id,
+        sku=sku,
+        promo_type=pt,
+        promo_id=body.promo_id,
+        allow_below_margin=body.allow_below_margin,
+    )
     action_repo = MLPromoActionRepository(session)
     await action_repo.log(
         sku=sku,
@@ -4306,6 +4377,7 @@ class ModifyPromoIn(BaseModel):
     promo_type: str = "PRICE_DISCOUNT"
     current_price: Decimal | None = None
     decided_by: str | None = None
+    allow_below_margin: bool = False
 
 
 async def _settle_eligible(
@@ -4409,6 +4481,15 @@ async def modify_promotion_endpoint(
                 ),
             },
         )
+
+    await ensure_min_margin(
+        session,
+        mlb_id=body.mlb_id,
+        promo_type=promo_type_u,
+        promo_id=body.promo_id,
+        price=body.new_price,
+        is_confirmed=body.allow_below_margin,
+    )
 
     # PRICE_DISCOUNT não tem edição in-place (PUT); só DEAL/SELLER_CAMPAIGN têm.
     # Então: DEAL/SELLER_CAMPAIGN baixando → PUT; PRICE_DISCOUNT (qualquer
@@ -4615,6 +4696,8 @@ async def modify_promotion_endpoint(
         price_after=float(body.new_price),
         floor_price=float(cap.margin_floor_price) if cap and cap.margin_floor_price else None,
         promo_type=promo_type,
+        promo_id=body.promo_id,
+        allow_below_margin=body.allow_below_margin,
     )
     action_repo = MLPromoActionRepository(session)
     await action_repo.log(
@@ -4841,7 +4924,7 @@ async def catalog_competitors(
     )
 
     # Flex: calibrated freight + nominal commission schedule (= Mercado Turbo).
-    _eff_comm, _eff_bands, _eff_comm_bands = await _effective_fees(session, mlb_id, snap)
+    _eff_comm, _eff_bands, _eff_comm_bands = await effective_fees(session, mlb_id, snap)
 
     def _margin(price: float | None) -> dict[str, float] | None:
         if (

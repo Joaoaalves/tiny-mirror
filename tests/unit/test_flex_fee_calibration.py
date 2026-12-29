@@ -1,6 +1,6 @@
 """Unit tests for the Flex fee-calibration override in margin math.
 
-``_effective_fees`` must override commission + freight ONLY for Flex
+``effective_fees`` must override commission + freight ONLY for Flex
 (non-fulfillment) listings that have a calibration row. Fulfillment listings
 and uncalibrated listings keep the snapshot values untouched.
 """
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tiny_mirror.api.routers.ml_promotions import _effective_fees
+from tiny_mirror.services.promo_margin_service import effective_fees
 
 pytestmark = pytest.mark.unit
 
@@ -75,7 +75,7 @@ async def test_fulfillment_gets_banded_freight_and_nominal_commission() -> None:
     """FULL: freight from the banded calculator schedule AND commission from the
     nominal ML schedule (operator decisions 2026-07-08). The snapshot commission
     remains as the band-lookup fallback; COST never flows through here."""
-    comm, bands, comm_bands = await _effective_fees(_Session("fulfillment", CALIB), "MLB1", SNAP)
+    comm, bands, comm_bands = await effective_fees(_Session("fulfillment", CALIB), "MLB1", SNAP)
     assert comm == Decimal("11.50")  # snapshot % = fallback do lookup por banda
     assert comm_bands == COMM_BANDS  # escada nominal vale pro FULL também
     assert bands == [{**b, "payback": 0.0} for b in FULL_FR_BANDS]
@@ -92,7 +92,7 @@ async def test_fulfillment_without_freight_schedule_keeps_snapshot() -> None:
         payback_per_unit_lt79=Decimal("0.00"),
         payback_per_unit_ge79=Decimal("0.00"),
     )
-    comm, bands, comm_bands = await _effective_fees(_Session("fulfillment", calib), "MLB1", SNAP)
+    comm, bands, comm_bands = await effective_fees(_Session("fulfillment", calib), "MLB1", SNAP)
     assert comm == Decimal("11.50")
     assert bands == SNAP.freight_bands  # sem tabela de frete → planilha
     assert comm_bands == COMM_BANDS  # mas a escada nominal ainda vale
@@ -100,7 +100,7 @@ async def test_fulfillment_without_freight_schedule_keeps_snapshot() -> None:
 
 @pytest.mark.asyncio
 async def test_flex_with_calibration_uses_banded_freight_and_commission() -> None:
-    comm, bands, comm_bands = await _effective_fees(_Session("xd_drop_off", CALIB), "MLB1", SNAP)
+    comm, bands, comm_bands = await effective_fees(_Session("xd_drop_off", CALIB), "MLB1", SNAP)
     assert comm == Decimal("16.50")
     assert bands == [{**b, "payback": 0.0} for b in FULL_FR_BANDS]  # schedule wins
     assert comm_bands == COMM_BANDS
@@ -108,7 +108,7 @@ async def test_flex_with_calibration_uses_banded_freight_and_commission() -> Non
 
 @pytest.mark.asyncio
 async def test_flex_without_calibration_keeps_snapshot() -> None:
-    comm, bands, comm_bands = await _effective_fees(_Session("self_service", None), "MLB1", SNAP)
+    comm, bands, comm_bands = await effective_fees(_Session("self_service", None), "MLB1", SNAP)
     assert comm == Decimal("11.50")
     assert bands == SNAP.freight_bands
     assert comm_bands is None
@@ -116,7 +116,7 @@ async def test_flex_without_calibration_keeps_snapshot() -> None:
 
 @pytest.mark.asyncio
 async def test_unknown_logistic_keeps_snapshot() -> None:
-    comm, bands, comm_bands = await _effective_fees(_Session(None, CALIB), "MLB1", SNAP)
+    comm, bands, comm_bands = await effective_fees(_Session(None, CALIB), "MLB1", SNAP)
     assert comm == Decimal("11.50")
     assert bands == SNAP.freight_bands
     assert comm_bands is None

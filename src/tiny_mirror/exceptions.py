@@ -7,6 +7,7 @@ project errors from unexpected ones with a single ``except`` clause.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 
@@ -129,3 +130,43 @@ class MLPromotionsReadError(TinyMirrorException):
         )
         self.mlb_id = mlb_id
         self.status_code = status_code
+
+
+class PromoMarginError(TinyMirrorException):
+    """The promotion falls below the margin the user configured, or its margin cannot
+    be calculated. Nothing was sent to Mercado Livre."""
+
+    def __init__(
+        self,
+        mlb_id: str,
+        *,
+        minimum_pct: Decimal,
+        margin_pct: Decimal | None,
+        price: Decimal | None,
+        is_burn_off: bool,
+    ) -> None:
+        rule = f"{'mínimo de queima' if is_burn_off else 'mínimo'} de {_pct(minimum_pct)}"
+        if margin_pct is None:
+            message = (
+                f"Não deu para calcular a margem de {mlb_id}: falta custo, tarifa ou preço. "
+                f"O {rule} não pôde ser conferido."
+            )
+        else:
+            message = (
+                f"A R$ {f'{price:.2f}'.replace('.', ',')}, a margem de {mlb_id} fica em "
+                f"{_pct(margin_pct)}, abaixo do {rule}."
+            )
+        super().__init__(
+            message,
+            {
+                "mlb_id": mlb_id,
+                "margin_pct": None if margin_pct is None else float(margin_pct),
+                "min_margin_pct": float(minimum_pct),
+                "price": None if price is None else float(price),
+                "is_burn_off": is_burn_off,
+            },
+        )
+
+
+def _pct(value: Decimal) -> str:
+    return f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",") + "%"

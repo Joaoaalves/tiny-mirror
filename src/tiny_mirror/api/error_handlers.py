@@ -9,7 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from tiny_mirror.exceptions import MLPromotionsReadError, TinyMirrorException
+from tiny_mirror.exceptions import MLPromotionsReadError, PromoMarginError, TinyMirrorException
 
 logger = structlog.get_logger(__name__)
 
@@ -67,6 +67,14 @@ async def _ml_promotions_read_handler(request: Request, exc: Exception) -> JSONR
     )
 
 
+async def _promo_margin_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, PromoMarginError)
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={"error": "below_min_margin", "message": exc.message, "details": exc.details},
+    )
+
+
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.critical(
         "Unhandled exception",
@@ -84,5 +92,6 @@ def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
     app.add_exception_handler(MLPromotionsReadError, _ml_promotions_read_handler)
+    app.add_exception_handler(PromoMarginError, _promo_margin_handler)
     app.add_exception_handler(TinyMirrorException, _tiny_mirror_exception_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)

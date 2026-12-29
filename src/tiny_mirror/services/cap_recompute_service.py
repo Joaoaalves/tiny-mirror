@@ -216,12 +216,13 @@ def calc_cap_for_snapshot(
     commission_pct: Any = None,
     freight_bands: list[dict[str, Any]] | None = None,
     commission_bands: list[dict[str, Any]] | None = None,
+    min_margin_pct: Decimal = MIN_MARGIN_PCT,
 ) -> CapCalculation:
     """Fallback derivation for MLBs that have NO active STARTED promo.
 
     Same legacy logic the operator was already comfortable with:
       1. base cap = ``snap.sheet_discount_pct`` or ``DEFAULT_CAP_PCT``;
-      2. compute the cap that still keeps ``MIN_MARGIN_PCT`` margin;
+      2. compute the cap that still keeps ``min_margin_pct`` margin;
       3. final cap = ``min(base, margin-protected)``;
       4. when the SKU can't even reach the margin floor at list price,
          cap = 0 (no promo allowed).
@@ -273,7 +274,7 @@ def calc_cap_for_snapshot(
         freight_bands=freight_bands,
         commission_bands=commission_bands,
     )
-    if full_price_margin.margin_pct < MIN_MARGIN_PCT:
+    if full_price_margin.margin_pct < min_margin_pct:
         return CapCalculation(
             mlb_id=snap.mlb_id,
             sku=snap.sku,
@@ -282,7 +283,7 @@ def calc_cap_for_snapshot(
             margin_pct_at_floor=full_price_margin.margin_pct,
             list_price=list_price,
             reason=(
-                f"margem {MIN_MARGIN_PCT}% inatingivel: a list_price "
+                f"margem {min_margin_pct}% inatingivel: a list_price "
                 f"R$ {list_price} so rende {full_price_margin.margin_pct}% margem"
             ),
             skipped=False,
@@ -293,7 +294,7 @@ def calc_cap_for_snapshot(
             base_cost=snap.base_cost,
             commission_pct=commission_pct,
             freight_bands=freight_bands,
-            min_margin_pct=MIN_MARGIN_PCT,
+            min_margin_pct=min_margin_pct,
             commission_bands=commission_bands,
         )
     except PricingDataError as exc:
@@ -329,7 +330,7 @@ def calc_cap_for_snapshot(
     if cap < base_cap:
         reason = (
             f"sem promo ativa; planilha pede {base_cap}% mas o piso de "
-            f"{MIN_MARGIN_PCT}% margem so permite {cap}%"
+            f"{min_margin_pct}% margem so permite {cap}%"
         )
     else:
         reason = (
@@ -446,8 +447,13 @@ async def recompute_all_caps(
     # Bulk-load the fee calibration + each MLB's logistic_type so the floor uses
     # the REAL fees: Flex gets commission+freight schedules; fulfillment gets
     # ONLY the banded freight (commission/cost stay on the snapshot).
-    from tiny_mirror.infrastructure.orm.models import MLFlexFeeCalibrationORM, MLListingORM
+    from tiny_mirror.infrastructure.orm.models import (
+        MLFlexFeeCalibrationORM,
+        MLListingORM,
+        ProductORM,
+    )
     from tiny_mirror.services.pricing_service import apply_flex_calibration
+    from tiny_mirror.services.promo_margin_service import load_margin_rules
 
     logistic_by_mlb: dict[str, str | None] = {
         r[0]: r[1]
@@ -484,6 +490,16 @@ async def recompute_all_caps(
     for synth in synths:
         by_sku.setdefault(synth.sku, []).append(synth)
 
+    rules = await load_margin_rules(session)
+    status_by_sku = {
+        row.sku: row.manual_status
+        for row in await session.execute(
+            select(ProductORM.sku, ProductORM.manual_status).where(
+                ProductORM.situation.in_(("A", "I"))
+            )
+        )
+    }
+
     actor = actor or f"auto-cap-recompute-{datetime.now(UTC).date().isoformat()}"
     stats = {
         "snapshots_read": len(snapshots),
@@ -501,6 +517,7 @@ async def recompute_all_caps(
     # Per-MLB upsert — no SKU-level consolidation anymore. Each anúncio gets
     # its own cap, derived from its own active STARTED promos (or fallback).
     for sku, snaps in sorted(by_sku.items()):
+        minimum = rules.minimum_for(status_by_sku.get(sku))
         for snap in snaps:
             baseline: dict[str, Any] | None = None
             # None = não buscamos promos nesta run (modo fallback ou snapshot
@@ -544,6 +561,7 @@ async def recompute_all_caps(
                     commission_pct=eff_comm,
                     freight_bands=eff_bands,
                     commission_bands=eff_comm_bands,
+                    min_margin_pct=MIN_MARGIN_PCT if minimum is None else minimum,
                 )
             )
 
