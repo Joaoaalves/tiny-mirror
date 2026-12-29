@@ -1,7 +1,8 @@
-"""Minimum promotion margins, configured by the user."""
+"""What counts as a good promotion, configured by the user."""
 
 from __future__ import annotations
 
+from dataclasses import asdict, fields
 from datetime import datetime
 from decimal import Decimal
 
@@ -12,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tiny_mirror.api.dependencies import db_session
 from tiny_mirror.infrastructure.orm.models import MLPromoMarginRulesORM
-from tiny_mirror.services.promo_margin_service import latest_margin_rules
+from tiny_mirror.services.promo_margin_service import MarginRules, latest_margin_rules
 
 logger = structlog.get_logger(__name__)
 
@@ -24,11 +25,16 @@ class MarginRulesOut(BaseModel):
 
     min_margin_pct: Decimal | None = None
     burn_off_min_margin_pct: Decimal | None = None
+    dispute_enabled: bool = True
+    idle_enabled: bool = True
+    idle_days: int = 30
+    burn_off_enabled: bool = True
+    min_stock: int = 3
     created_by: str | None = None
     created_at: datetime | None = None
 
 
-class MarginRulesIn(BaseModel):
+class PromoRulesIn(BaseModel):
     """``None`` turns the rule off. Without a burn-off minimum, products being burned
     off follow the general one."""
 
@@ -36,10 +42,14 @@ class MarginRulesIn(BaseModel):
 
     min_margin_pct: Decimal | None = Field(ge=0, le=90, decimal_places=2)
     burn_off_min_margin_pct: Decimal | None = Field(ge=-100, le=90, decimal_places=2)
-    decided_by: str = Field(min_length=1, max_length=120)
+    dispute_enabled: bool = True
+    idle_enabled: bool = True
+    idle_days: int = Field(default=30, ge=1, le=365)
+    burn_off_enabled: bool = True
+    min_stock: int = Field(default=3, ge=0, le=100_000)
 
     @model_validator(mode="after")
-    def burn_off_is_not_stricter(self) -> MarginRulesIn:
+    def burn_off_is_not_stricter(self) -> PromoRulesIn:
         if self.burn_off_min_margin_pct is None:
             return self
         if self.min_margin_pct is None:
@@ -47,6 +57,13 @@ class MarginRulesIn(BaseModel):
         if self.burn_off_min_margin_pct > self.min_margin_pct:
             raise ValueError("a margem de queima não pode ser maior que a margem mínima")
         return self
+
+    def to_rules(self) -> MarginRules:
+        return MarginRules(**self.model_dump(include={f.name for f in fields(MarginRules)}))
+
+
+class MarginRulesIn(PromoRulesIn):
+    decided_by: str = Field(min_length=1, max_length=120)
 
 
 @router.get("", response_model=MarginRulesOut)
@@ -59,11 +76,7 @@ async def get_margin_rules(session: AsyncSession = Depends(db_session)) -> Margi
 async def save_margin_rules(
     body: MarginRulesIn, session: AsyncSession = Depends(db_session)
 ) -> MarginRulesOut:
-    row = MLPromoMarginRulesORM(
-        min_margin_pct=body.min_margin_pct,
-        burn_off_min_margin_pct=body.burn_off_min_margin_pct,
-        created_by=body.decided_by,
-    )
+    row = MLPromoMarginRulesORM(**asdict(body.to_rules()), created_by=body.decided_by)
     session.add(row)
     await session.commit()
     await session.refresh(row)

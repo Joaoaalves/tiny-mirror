@@ -2179,15 +2179,37 @@ class MLFlexFeeCalibrationORM(Base):
 # ml_panel_promos — verdade do PAINEL do vendedor por (anúncio, campanha)
 # ---------------------------------------------------------------------------
 class MLPromoMarginRulesORM(Base):
-    """Minimum promotion margins. Append-only: the latest row is in force."""
+    """What the user accepts as a good promotion. Append-only: the latest row is in force."""
 
     __tablename__ = "ml_promo_margin_rules"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     min_margin_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
     burn_off_min_margin_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
+    dispute_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    idle_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    idle_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("30"))
+    burn_off_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    min_stock: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("3"))
     created_by: Mapped[str] = mapped_column(String(120), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class MLPromoSuggestionDismissalORM(Base):
+    """A suggestion the user chose not to follow. It stays hidden for a while."""
+
+    __tablename__ = "ml_promo_suggestion_dismissals"
+
+    mlb_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(20), primary_key=True)
+    dismissed_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    dismissed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
