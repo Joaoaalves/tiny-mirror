@@ -31,6 +31,7 @@ from tiny_mirror.database import AsyncSessionLocal
 from tiny_mirror.infrastructure.orm.models import (
     MLCatalogStatusORM,
     MLCostsSnapshotORM,
+    MLItemVisitsDailyORM,
     MLListingAdsCostORM,
     MLListingORM,
     MLPromoActionORM,
@@ -122,6 +123,7 @@ async def _clean(db: AsyncSession) -> None:
         MLCostsSnapshotORM,
         MLPromotionORM,
         MLSalesDailyORM,
+        MLItemVisitsDailyORM,
         MLPromoSuggestionDismissalORM,
         MLPromoActionORM,
         MLListingAdsCostORM,
@@ -151,6 +153,44 @@ async def test_catalog_listing_and_its_twin_are_one_suggestion(session: AsyncSes
     assert suggestion["promo"] == {"type": "SMART", "id": "P-SUG", "name": "Campanha"}
     # 88 + 4 from ML - 50 cost - 8.80 commission - 10.12 tax - 5 freight
     assert suggestion["result"]["margin"] == Decimal("18.08")
+
+
+async def test_visits_of_both_twins_are_added_up(session: AsyncSession) -> None:
+    await _save(session)
+    session.add_all(
+        [
+            MLItemVisitsDailyORM(mlb_id=CATALOG, visit_date=date.today(), visits=30),
+            MLItemVisitsDailyORM(mlb_id=TWIN, visit_date=date.today(), visits=12),
+            MLItemVisitsDailyORM(
+                mlb_id=TWIN, visit_date=date.today() - timedelta(days=40), visits=500
+            ),
+        ]
+    )
+    await session.commit()
+    [suggestion] = await _mine(session)
+    assert suggestion["visits_30d"] == 42
+
+
+async def test_old_catalog_reading_says_nothing(session: AsyncSession) -> None:
+    status = await session.get(MLCatalogStatusORM, CATALOG)
+    assert status is not None
+    status.status, status.winner_price = "winning", Decimal("100")
+    offer = await session.scalar(select(MLPromotionORM).where(MLPromotionORM.mlb_id == CATALOG))
+    assert offer is not None
+    offer.status = "started"
+    await session.commit()
+
+    async def row() -> dict[str, Any]:
+        [found] = [r for r in await active_promotions(session) if r["mlb_id"] == CATALOG]
+        return found
+
+    fresh = await row()
+    assert (fresh["catalog_status"], fresh["winner_price"]) == ("winning", Decimal("100"))
+    assert fresh["price_to_win"] is None
+    status.fetched_at = NOW - timedelta(days=3)
+    await session.commit()
+    stale = await row()
+    assert (stale["is_catalog"], stale["catalog_status"]) == (True, None)
 
 
 async def test_preview_shows_the_effect_without_saving(session: AsyncSession) -> None:
